@@ -217,3 +217,57 @@ class Candidate(Input):
 
 class ScanOutput(Input):
     candidates: Annotated[list[Candidate], Field(max_length=250)]
+
+
+class BayDiffItem(Input):
+    sku_name: Name
+    brand: Annotated[str, Field(max_length=300)] | None = None
+    before_facings: Annotated[int, Field(strict=True, ge=0, le=100_000)]
+    after_facings: Annotated[int, Field(strict=True, ge=0, le=100_000)]
+    delta: Annotated[int, Field(strict=True, ge=-100_000, le=100_000)]
+    status: Literal["out_of_shelf", "low_facings", "misplaced", "restocked", "unchanged"]
+
+    @model_validator(mode="after")
+    def consistent_delta(self):
+        if self.delta != self.after_facings - self.before_facings:
+            raise ValueError("delta must equal after_facings - before_facings")
+        return self
+
+
+class PlanogramAuditOutput(Input):
+    items: Annotated[list[BayDiffItem], Field(max_length=500)]
+    out_of_shelf_count: Annotated[int, Field(strict=True, ge=0, le=100_000)]
+    misplaced_count: Annotated[int, Field(strict=True, ge=0, le=100_000)]
+    restock_priority: Annotated[list[Name], Field(max_length=500)]
+    reasoning_summary: Annotated[str, Field(min_length=1, max_length=4000)]
+
+    @model_validator(mode="after")
+    def consistent_counts(self):
+        out_of_shelf = sum(item.status == "out_of_shelf" for item in self.items)
+        misplaced = sum(item.status == "misplaced" for item in self.items)
+        if self.out_of_shelf_count != out_of_shelf:
+            raise ValueError("out_of_shelf_count must match out_of_shelf items")
+        if self.misplaced_count != misplaced:
+            raise ValueError("misplaced_count must match misplaced items")
+        audited_skus = {item.sku_name for item in self.items}
+        if any(name not in audited_skus for name in self.restock_priority):
+            raise ValueError("restock_priority must reference audited SKUs")
+        return self
+
+
+class WorkOrderTask(Input):
+    priority: Literal["P1_URGENT", "P2_HIGH", "P3_NORMAL"]
+    floor_name: Annotated[str, Field(min_length=1, max_length=200)]
+    shelf_name: Annotated[str, Field(min_length=1, max_length=200)]
+    sku_name: Annotated[str, Field(min_length=1, max_length=200)]
+    current_qty: Annotated[int, Field(strict=True, ge=0, le=10**9)] | None = None
+    action: Annotated[str, Field(min_length=1, max_length=1000)]
+    cited_event_ids: Annotated[list[ID], Field(default_factory=list, max_length=100)]
+
+
+class FloorOpsCopilotOutput(Input):
+    answer: Annotated[str, Field(min_length=1, max_length=4000)]
+    cited_event_ids: Annotated[list[ID], Field(default_factory=list, max_length=200)]
+    work_order_title: Annotated[str, Field(min_length=1, max_length=300)]
+    tasks: Annotated[list[WorkOrderTask], Field(default_factory=list, max_length=50)]
+

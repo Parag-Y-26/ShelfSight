@@ -1,10 +1,15 @@
 import base64
+import json
 import time
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
+from starlette import formparsers
+
+from shelfsight.config import Settings
+from shelfsight.providers import MAX_COPILOT_AUDIO_BYTES, GeminiVisionModel
 
 
 def test_auth_pair_replay_expiry_and_revoke(environment):
@@ -416,3 +421,443 @@ def test_capture_interval_must_fit_frame_timeout(store, interval):
             json={"settings": {"monitoring_interval_ms": interval}},
         )
         assert response.status_code == 422, response.text
+
+
+def _setup_copilot_fake(app, monkeypatch, reply_factory):
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append({"model": model, "contents": list(contents), "config": config})
+            return SimpleNamespace(text=json.dumps(reply_factory(contents)))
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options):
+            self.api_key = api_key
+            self.http_options = http_options
+            self.models = FakeModels()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("google.genai.Client", FakeClient)
+    app.state.gemini_copilot = GeminiVisionModel(
+        Settings(
+            gemini_api_key="test-gemini-key",
+            gemini_model="gemini-2.5-flash",
+            _env_file=None,
+        ),
+        app.state.config,
+    )
+    return calls
+
+
+def test_floor_copilot_text_audio_citation_stripping_and_owner_isolation(
+    store, environment, monkeypatch
+):
+    client, app, headers_a, data_a, _ = store
+    store_a = data_a["store"]["id"]
+    shelf_a = data_a["shelves"][0]
+    add_item(client, headers_a, data_a, name="Owner A Biscuit")
+
+    visit_a = app.state.db.event(
+        "a",
+        store_a,
+        "visit",
+        {
+            "shelf_id": shelf_a["id"],
+            "started_at": "2026-10-22T10:00:00Z",
+            "ended_at": "2026-10-22T10:00:12Z",
+            "dwell_seconds": 12.0,
+        },
+    )
+    audit_a = app.state.db.event(
+        "a",
+        store_a,
+        "planogram_audit",
+        {
+            "shelf_id": shelf_a["id"],
+            "summary": "Row 1 slot 1 verified",
+        },
+    )
+
+    # Create a separate store for Owner B to prove strict cross-tenant isolation.
+    headers_b = environment[2]("b")
+    store_b_resp = client.post(
+        "/v1/stores",
+        headers=headers_b,
+        json={
+            "name": "Secret Rival Store",
+            "type_id": "grocery",
+            "goal_id": "stockouts",
+            "currency": "INR",
+            "unit": "m",
+            "timezone": "Asia/Kolkata",
+            "shelf_count": 1,
+            "floor": {"name": "Rival Floor", "width": 10, "length": 10},
+        },
+    )
+    assert store_b_resp.status_code == 201
+    store_b = store_b_resp.json()["id"]
+    audit_b = app.state.db.event(
+        "b",
+        store_b,
+        "planogram_audit",
+        {"summary": "Owner B confidential audit"},
+    )
+
+    calls = _setup_copilot_fake(
+        app,
+        monkeypatch,
+        lambda _contents: {
+            "answer": "Shelf 1 needs urgent restocking.",
+            "cited_event_ids": [visit_a["id"], "hallucinated-evt-999", audit_b["id"]],
+            "work_order_title": "Morning Shift Restock",
+            "tasks": [
+                {
+                    "priority": "P1_URGENT",
+                    "floor_name": data_a["floors"][0]["name"],
+                    "shelf_name": shelf_a["name"],
+                    "sku_name": "Owner A Biscuit",
+                    "current_qty": 13,
+                    "action": "Restock 12 units from backroom",
+                    "cited_event_ids": [audit_a["id"], "fake-task-evt", audit_b["id"]],
+                }
+            ],
+        },
+    )
+
+    # 1. Cross-owner isolation: Owner B receives 404 and Gemini is never called.
+    forbidden = client.post(
+        f"/v1/stores/{store_a}/copilot",
+        headers=headers_b,
+        data={"language": "en", "question": "Show inventory"},
+    )
+    assert forbidden.status_code == 404
+    assert calls == []
+
+    # 2. Text query path + hallucinated / foreign event ID stripping.
+    text_resp = client.post(
+        f"/v1/stores/{store_a}/copilot",
+        headers=headers_a,
+        data={"language": "hi", "question": "कौन सा शेल्फ रीस्टॉक करना है?"},
+    )
+    assert text_resp.status_code == 200, text_resp.text
+    body = text_resp.json()
+    assert body["work_order_title"] == "Morning Shift Restock"
+    assert body["cited_event_ids"] == [visit_a["id"], audit_a["id"]]
+    assert body["tasks"][0]["cited_event_ids"] == [audit_a["id"]]
+    assert "hallucinated-evt-999" not in body["shift_ticket_text"]
+    assert audit_b["id"] not in body["shift_ticket_text"]
+    assert visit_a["id"] in body["shift_ticket_text"]
+    assert "[P1_URGENT]" in body["shift_ticket_text"]
+
+    prompt_sent = str(calls[0]["contents"][0])
+    assert calls[0]["model"] == "gemini-2.5-flash"
+    assert "Hindi" in prompt_sent
+    assert "Owner A Biscuit" in prompt_sent
+    assert "Secret Rival Store" not in prompt_sent
+    assert audit_b["id"] not in prompt_sent
+
+    # 3. Multimodal audio query path attaches Part.from_bytes in memory.
+    sample_audio = b"webm-opus-voice-note-bytes"
+    audio_resp = client.post(
+        f"/v1/stores/{store_a}/copilot",
+        headers=headers_a,
+        data={"language": "mr"},
+        files={"audio": ("shift.webm", sample_audio, "audio/webm;codecs=opus")},
+    )
+    assert audio_resp.status_code == 200, audio_resp.text
+    assert len(calls) == 2
+    audio_contents = calls[1]["contents"]
+    assert "Marathi" in str(audio_contents[0])
+    audio_part = audio_contents[-1]
+    assert audio_part.inline_data.data == sample_audio
+    assert audio_part.inline_data.mime_type == "audio/webm"
+
+
+def test_floor_copilot_input_bounds_fail_closed_and_rate_limit(store, monkeypatch):
+    client, app, headers, data, _ = store
+    store_id = data["store"]["id"]
+
+    # Unconfigured Gemini fails closed with 503.
+    unconfigured = client.post(
+        f"/v1/stores/{store_id}/copilot",
+        headers=headers,
+        data={"language": "en", "question": "Any low stock?"},
+    )
+    assert unconfigured.status_code == 503
+
+    _setup_copilot_fake(
+        app,
+        monkeypatch,
+        lambda _contents: {
+            "answer": "All stocked.",
+            "cited_event_ids": [],
+            "work_order_title": "Shift Check",
+            "tasks": [],
+        },
+    )
+
+    assert (
+        client.post(
+            f"/v1/stores/{store_id}/copilot",
+            headers=headers,
+            data={"language": "fr", "question": "Bonjour"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/v1/stores/{store_id}/copilot",
+            headers=headers,
+            data={"language": "en", "question": "   "},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/v1/stores/{store_id}/copilot",
+            headers=headers,
+            data={"language": "en"},
+            files={"audio": ("too-big.webm", b"x" * (MAX_COPILOT_AUDIO_BYTES + 1), "audio/webm")},
+        ).status_code
+        == 413
+    )
+
+    ai_limiter = app.state.limiters["ai"]
+    while len(ai_limiter.entries["copilot:a"]) < ai_limiter.limit:
+        ai_limiter.check("copilot:a")
+    assert (
+        client.post(
+            f"/v1/stores/{store_id}/copilot",
+            headers=headers,
+            data={"language": "en", "question": "Check stock"},
+        ).status_code
+        == 429
+    )
+
+
+def _audit_payload():
+    return {
+        "items": [
+            {
+                "sku_name": "Cola 500ml",
+                "brand": "Acme",
+                "before_facings": 4,
+                "after_facings": 0,
+                "delta": -4,
+                "status": "out_of_shelf",
+            },
+            {
+                "sku_name": "Salted Chips",
+                "brand": None,
+                "before_facings": 2,
+                "after_facings": 1,
+                "delta": -1,
+                "status": "misplaced",
+            },
+            {
+                "sku_name": "Mineral Water",
+                "brand": "Clear",
+                "before_facings": 3,
+                "after_facings": 5,
+                "delta": 2,
+                "status": "restocked",
+            },
+        ],
+        "out_of_shelf_count": 1,
+        "misplaced_count": 1,
+        "restock_priority": ["Cola 500ml", "Mineral Water"],
+        "reasoning_summary": "Cola is out of shelf and chips are misplaced; water was restocked.",
+    }
+
+
+def _audit_upload():
+    ok, encoded = cv2.imencode(".jpg", np.zeros((64, 64, 3), dtype=np.uint8))
+    assert ok
+    image = encoded.tobytes()
+    files = {
+        "before": ("before.jpg", image, "image/jpeg"),
+        "after": ("after.jpg", image, "image/jpeg"),
+    }
+    return image, files
+
+
+def test_audit_diff_is_owner_scoped(store, environment):
+    client, app, _, data, _ = store
+    other = environment[2]("b")
+    _, files = _audit_upload()
+    response = client.post(
+        f"/v1/stores/{data['store']['id']}/shelves/{data['shelves'][0]['id']}/audit-diff",
+        headers=other,
+        files=files,
+    )
+    assert response.status_code == 404
+    assert app.state.vision_providers["injected"].audit_calls == []
+
+
+def test_audit_diff_returns_structured_output_and_event_citation(store):
+    client, app, headers, data, _ = store
+    vision = app.state.vision_providers["injected"]
+    vision.available = True
+    vision.audit_result = _audit_payload()
+    image, files = _audit_upload()
+    shelf = data["shelves"][0]
+    response = client.post(
+        f"/v1/stores/{data['store']['id']}/shelves/{shelf['id']}/audit-diff",
+        headers=headers,
+        files=files,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["out_of_shelf_count"] == 1
+    assert body["misplaced_count"] == 1
+    assert body["restock_priority"] == ["Cola 500ml", "Mineral Water"]
+    assert body["items"][0]["status"] == "out_of_shelf"
+    assert body["shelf_id"] == shelf["id"]
+    assert body["event_id"]
+    assert vision.audit_calls == [(image, image, shelf["name"])]
+
+    events = client.get(f"/v1/stores/{data['store']['id']}/events", headers=headers).json()["items"]
+    audit = next(event for event in events if event["type"] == "planogram_audit")
+    assert audit["id"] == body["event_id"]
+    assert audit["shelf_id"] == shelf["id"]
+    assert audit["out_of_shelf_count"] == 1
+    assert audit["misplaced_count"] == 1
+    assert audit["summary"] == body["reasoning_summary"]
+    assert "items" not in audit
+    assert "restock_priority" not in audit
+
+
+def test_audit_diff_persists_zero_raw_image_bytes(store, tmp_path):
+    client, app, headers, data, _ = store
+    vision = app.state.vision_providers["injected"]
+    vision.available = True
+    vision.audit_result = _audit_payload()
+    image, files = _audit_upload()
+    response = client.post(
+        f"/v1/stores/{data['store']['id']}/shelves/{data['shelves'][0]['id']}/audit-diff",
+        headers=headers,
+        files=files,
+    )
+    assert response.status_code == 200, response.text
+
+    app.state.db.execute("PRAGMA wal_checkpoint(FULL)")
+    database = (tmp_path / "test.sqlite3").read_bytes()
+    for marker in (
+        image,
+        base64.b64encode(image),
+        b"data:image",
+        b"image_base64",
+        b"before_image",
+        b"after_image",
+    ):
+        assert marker not in database
+
+    row = app.state.db.execute(
+        "SELECT data FROM events WHERE kind='planogram_audit'"
+    ).fetchone()
+    payload = json.loads(row["data"])
+    assert payload["out_of_shelf_count"] == 1
+    assert payload["misplaced_count"] == 1
+    assert payload["summary"] == _audit_payload()["reasoning_summary"]
+    assert "items" not in payload
+    assert "restock_priority" not in payload
+
+
+def _large_jpeg():
+    rng = np.random.default_rng(7)
+    noise = rng.integers(0, 256, (1200, 1200, 3), dtype=np.uint8)
+    ok, encoded = cv2.imencode(".jpg", noise, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    assert ok
+    return encoded.tobytes()
+
+
+def _planogram_audit_events(client, data, headers):
+    events = client.get(f"/v1/stores/{data['store']['id']}/events", headers=headers).json()["items"]
+    return [event for event in events if event["type"] == "planogram_audit"]
+
+
+def test_audit_diff_keeps_large_bay_photos_in_memory(store, monkeypatch):
+    client, app, headers, data, _ = store
+    vision = app.state.vision_providers["injected"]
+    vision.available = True
+    vision.audit_result = _audit_payload()
+    image = _large_jpeg()
+    assert 1024 * 1024 < len(image) <= app.state.config.data["limits"]["max_image_bytes"]
+
+    spool_sizes = []
+    real_spooled = formparsers.SpooledTemporaryFile
+
+    def recording_spooled(*args, **kwargs):
+        spool_sizes.append(kwargs["max_size"])
+        return real_spooled(*args, **kwargs)
+
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", recording_spooled)
+    shelf = data["shelves"][0]
+    response = client.post(
+        f"/v1/stores/{data['store']['id']}/shelves/{shelf['id']}/audit-diff",
+        headers=headers,
+        files={
+            "before": ("before.jpg", image, "image/jpeg"),
+            "after": ("after.jpg", image, "image/jpeg"),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert vision.audit_calls == [(image, image, shelf["name"])]
+    accepted_body_limit = app.state.config.data["limits"]["max_image_bytes"] * 2 + 65536
+    assert spool_sizes and all(size >= accepted_body_limit for size in spool_sizes)
+
+
+def test_audit_diff_does_not_fall_back_when_injected_provider_cannot_audit(store, monkeypatch):
+    client, app, headers, data, _ = store
+    app.state.vision_providers["injected"] = SimpleNamespace(
+        available=True, reason="Scan-only test provider", scan=lambda image: []
+    )
+    calls = []
+
+    def spy_audit(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _audit_payload()
+
+    monkeypatch.setattr(app.state.gemini_copilot, "available", True, raising=False)
+    monkeypatch.setattr(app.state.gemini_copilot, "reason", "Gemini spy", raising=False)
+    monkeypatch.setattr(app.state.gemini_copilot, "audit_bay_diff", spy_audit, raising=False)
+    _, files = _audit_upload()
+    response = client.post(
+        f"/v1/stores/{data['store']['id']}/shelves/{data['shelves'][0]['id']}/audit-diff",
+        headers=headers,
+        files=files,
+    )
+    assert response.status_code == 503, response.text
+    assert calls == []
+    assert _planogram_audit_events(client, data, headers) == []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda payload: payload["items"][0].__setitem__("delta", -3), id="delta"),
+        pytest.param(lambda payload: payload.__setitem__("out_of_shelf_count", 2), id="counts"),
+        pytest.param(
+            lambda payload: payload.__setitem__("restock_priority", ["Unknown SKU"]),
+            id="priority",
+        ),
+    ],
+)
+def test_audit_diff_rejects_inconsistent_audit_output(store, mutate):
+    client, app, headers, data, _ = store
+    vision = app.state.vision_providers["injected"]
+    vision.available = True
+    payload = _audit_payload()
+    mutate(payload)
+    vision.audit_result = payload
+    _, files = _audit_upload()
+    response = client.post(
+        f"/v1/stores/{data['store']['id']}/shelves/{data['shelves'][0]['id']}/audit-diff",
+        headers=headers,
+        files=files,
+    )
+    assert response.status_code == 502, response.text
+    assert _planogram_audit_events(client, data, headers) == []

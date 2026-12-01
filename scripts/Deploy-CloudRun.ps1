@@ -12,21 +12,29 @@ param(
     [ValidatePattern('^$|^[A-Za-z0-9_-]+$')]
     [string]$GeminiSecret = '',
     [ValidatePattern('^$|^[A-Za-z0-9._/-]+$')]
-    [string]$GeminiModel = ''
+    [string]$GeminiModel = '',
+    [switch]$SandboxMode
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $localConfigPath = Join-Path $projectRoot 'config/local.json'
-if ((-not $SupabaseUrl -or -not $SupabasePublishableKey) -and (Test-Path -LiteralPath $localConfigPath)) {
+if (-not $SandboxMode -and (-not $SupabaseUrl -or -not $SupabasePublishableKey) -and (Test-Path -LiteralPath $localConfigPath)) {
     $localConfig = Get-Content -LiteralPath $localConfigPath -Raw | ConvertFrom-Json
-    if (-not $SupabaseUrl) { $SupabaseUrl = $localConfig.SUPABASE_URL }
-    if (-not $SupabasePublishableKey) { $SupabasePublishableKey = $localConfig.SUPABASE_PUBLISHABLE_KEY }
+    if (-not $SupabaseUrl) { $SupabaseUrl = [string]$localConfig.SUPABASE_URL }
+    if (-not $SupabasePublishableKey) { $SupabasePublishableKey = [string]$localConfig.SUPABASE_PUBLISHABLE_KEY }
 }
-if ($SupabaseUrl -notmatch '^https://[a-z0-9-]+\.supabase\.co$' -or -not $SupabasePublishableKey) {
-    throw 'Configure SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in config/local.json or pass both values.'
+if (-not $SandboxMode) {
+    if ($SupabaseUrl -notmatch '^https://[a-z0-9-]+\.supabase\.co$' -or -not $SupabasePublishableKey) {
+        throw 'Configure SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in config/local.json or pass both values.'
+    }
+} elseif ($SupabaseUrl -and $SupabaseUrl -notmatch '^https://[a-z0-9-]+\.supabase\.co$') {
+    throw 'SupabaseUrl must match https://<project-ref>.supabase.co when supplied.'
 }
-if ([bool]$GeminiSecret -ne [bool]$GeminiModel) {
+if ($SandboxMode -and -not $GeminiModel) {
+    $GeminiModel = 'gemini-2.5-flash'
+}
+if (-not $SandboxMode -and ([bool]$GeminiSecret -ne [bool]$GeminiModel)) {
     throw 'Supply GeminiSecret and GeminiModel together, or omit both to leave shelf vision unavailable.'
 }
 if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
@@ -38,6 +46,24 @@ function Invoke-Gcloud {
     $result = & gcloud @Arguments
     if ($LASTEXITCODE -ne 0) { throw "gcloud failed: $($Arguments[0..1] -join ' ')" }
     return $result
+}
+
+function Get-HttpStatusCode {
+    param([string]$Uri)
+    try {
+        $response = Invoke-WebRequest -Uri $Uri -TimeoutSec 60 -UseBasicParsing
+        return [int]$response.StatusCode
+    } catch [System.Net.WebException] {
+        if ($_.Exception.Response) {
+            return [int]$_.Exception.Response.StatusCode
+        }
+        throw
+    } catch {
+        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+            return [int]$_.Exception.Response.StatusCode
+        }
+        throw
+    }
 }
 
 # Do not start a build or enable services until billing is confirmed.
@@ -53,8 +79,14 @@ Invoke-Gcloud -Arguments @(
     'artifactregistry.googleapis.com', "--project=$ProjectId", '--quiet'
 ) | Out-Host
 
-$environment = "SHELFSIGHT_SUPABASE_URL=$SupabaseUrl,SHELFSIGHT_SUPABASE_PUBLISHABLE_KEY=$SupabasePublishableKey,SHELFSIGHT_CLOUD_MODE=true"
-if ($GeminiModel) { $environment += ",SHELFSIGHT_GEMINI_MODEL=$GeminiModel" }
+$envVars = @(
+    'SHELFSIGHT_CLOUD_MODE=true'
+    "SHELFSIGHT_SANDBOX_MODE=$($SandboxMode.IsPresent.ToString().ToLowerInvariant())"
+)
+if ($SupabaseUrl) { $envVars += "SHELFSIGHT_SUPABASE_URL=$SupabaseUrl" }
+if ($SupabasePublishableKey) { $envVars += "SHELFSIGHT_SUPABASE_PUBLISHABLE_KEY=$SupabasePublishableKey" }
+if ($GeminiModel) { $envVars += "SHELFSIGHT_GEMINI_MODEL=$GeminiModel" }
+$environment = $envVars -join ','
 $deployArguments = @(
     'run', 'deploy', $ServiceName, "--project=$ProjectId", "--region=$Region",
     "--source=$projectRoot", '--allow-unauthenticated', '--port=8080',
@@ -75,9 +107,17 @@ if ($serviceUrl -notmatch '^https://[^/]+\.run\.app$') {
 }
 $health = Invoke-RestMethod -Uri "$serviceUrl/health" -TimeoutSec 60
 if ($health.status -ne 'ok') { throw 'Cloud Run health verification failed.' }
-$guard = Invoke-WebRequest -Uri "$serviceUrl/v1/stores" -TimeoutSec 60 -SkipHttpErrorCheck
-if ($guard.StatusCode -ne 401) {
+$web = Invoke-WebRequest -Uri "$serviceUrl/" -TimeoutSec 60 -UseBasicParsing
+$contentType = [string]($web.Headers['Content-Type'])
+if ($web.StatusCode -ne 200 -or $contentType -notmatch 'text/html' -or $web.Content -notmatch '<!DOCTYPE html>|<html') {
+    throw 'Cloud Run root URL did not return HTTP 200 HTML.'
+}
+if ((Get-HttpStatusCode -Uri "$serviceUrl/v1/stores") -ne 401) {
     throw 'The deployed API did not enforce authentication on store data.'
 }
-Write-Host "Verified API address (enter this in the Android app): $serviceUrl"
+if ($SandboxMode) {
+    Write-Host "Verified Cloud Run sandbox web app and API: $serviceUrl"
+} else {
+    Write-Host "Verified API address (enter this in the Android app): $serviceUrl"
+}
 $serviceUrl

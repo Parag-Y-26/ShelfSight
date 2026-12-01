@@ -15,6 +15,12 @@ abstract class ShelfSightRepository {
   Future<String> text(String path, {Map<String, dynamic>? query});
   Future<dynamic> upload(String path, String filePath);
   Future<dynamic> uploadBytes(String path, Uint8List bytes);
+  Future<dynamic> postMultipart(
+    String path, {
+    Map<String, String> fields = const {},
+    List<({String field, String filename, Uint8List bytes, String? mimeType})>
+        files = const [],
+  });
   Future<WebSocketChannel> openSocket(String path);
 }
 
@@ -45,6 +51,13 @@ class RemoteServerRepository implements ShelfSightRepository {
   @override
   Future<dynamic> uploadBytes(String path, Uint8List bytes) =>
       client.uploadBytes(path, bytes);
+  @override
+  Future<dynamic> postMultipart(
+    String path, {
+    Map<String, String> fields = const {},
+    List<({String field, String filename, Uint8List bytes, String? mimeType})>
+        files = const [],
+  }) => client.postMultipart(path, fields: fields, files: files);
   @override
   Future<WebSocketChannel> openSocket(String path) => client.openSocket(path);
 }

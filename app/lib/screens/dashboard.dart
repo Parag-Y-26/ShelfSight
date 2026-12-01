@@ -5,14 +5,39 @@ import 'package:go_router/go_router.dart';
 import '../core/app_controller.dart';
 import '../core/strings.dart';
 import '../core/theme.dart';
+import '../widgets/copilot_panel.dart';
 import '../widgets/shared.dart';
 import '../widgets/provider_badge.dart';
 import '../widgets/store_summary.dart';
 
-class DashboardScreen extends ConsumerWidget {
+class DashboardScreen extends ConsumerStatefulWidget {
   const DashboardScreen({super.key});
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<DashboardScreen> createState() => _DashboardScreenState();
+}
+
+class _DashboardScreenState extends ConsumerState<DashboardScreen> {
+  bool _wiping = false;
+  String? _wipeError;
+
+  Future<void> _wipeData() async {
+    if (_wiping) return;
+    setState(() {
+      _wiping = true;
+      _wipeError = null;
+    });
+    try {
+      await ref.read(appControllerProvider).wipePrivateSandbox();
+      if (mounted) GoRouter.maybeOf(context)?.go('/login');
+    } catch (error) {
+      if (mounted) setState(() => _wipeError = friendlyError(error));
+    } finally {
+      if (mounted) setState(() => _wiping = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final controller = ref.watch(appControllerProvider);
     final store = controller.store;
     return AppBackGuard(
@@ -27,6 +52,75 @@ class DashboardScreen extends ConsumerWidget {
             child: ListView(
               padding: const EdgeInsets.all(Tokens.lg),
               children: [
+                if (!controller.isStandalone) ...[
+                  DecoratedBox(
+                    key: const ValueKey('privacy-status-banner'),
+                    decoration: BoxDecoration(
+                      color: Tokens.surface,
+                      borderRadius: BorderRadius.circular(Tokens.md),
+                      border: Border.all(
+                        color: Tokens.teal.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Tokens.md,
+                        vertical: Tokens.sm,
+                      ),
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: Tokens.sm,
+                        runSpacing: Tokens.xs,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.verified_user_outlined,
+                                color: Tokens.teal,
+                                size: 20,
+                              ),
+                              const SizedBox(width: Tokens.xs),
+                              Flexible(
+                                child: Text(
+                                  tr(context, 'privacyBannerText'),
+                                  style: Theme.of(
+                                    context,
+                                  ).textTheme.bodySmall?.copyWith(
+                                    color: Tokens.navy,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          OutlinedButton.icon(
+                            key: const ValueKey('wipe-my-data-button'),
+                            onPressed: _wiping ? null : _wipeData,
+                            icon: const Icon(
+                              Icons.delete_sweep_outlined,
+                              size: 18,
+                              color: Tokens.danger,
+                            ),
+                            label: Text(
+                              tr(
+                                context,
+                                _wiping ? 'wipingData' : 'wipeMyData',
+                              ),
+                              style: const TextStyle(color: Tokens.danger),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (_wipeError != null) ...[
+                    const SizedBox(height: Tokens.xs),
+                    ErrorNotice(message: tr(context, _wipeError!)),
+                  ],
+                  const SizedBox(height: Tokens.md),
+                ],
                 Row(
                   children: [
                     Image.asset(
@@ -67,6 +161,8 @@ class DashboardScreen extends ConsumerWidget {
                 const SizedBox(height: Tokens.lg),
                 const ProviderBadge(),
                 if (store != null) const StoreSummary(),
+                if (!controller.isStandalone && store != null)
+                  const FloorOpsCopilotCard(),
                 if (controller.isOffline)
                   InfoCard(
                     child: Row(

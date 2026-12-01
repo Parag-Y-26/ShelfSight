@@ -231,6 +231,54 @@ class ApiClient {
     await _storage.write(key: 'api_mode', value: 'cloud');
   }
 
+  Future<Map<String, dynamic>> fetchPublicConfig() async {
+    if (!hasApiAddress) return const {};
+    final base = apiUri(_cloudAddress!);
+    final options = BaseOptions(
+      baseUrl: '${base.toString()}/v1',
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(seconds: 10),
+      followRedirects: false,
+      headers: {HttpHeaders.acceptHeader: 'application/json'},
+    );
+    final probe = _createDio?.call(options) ?? Dio(options);
+    try {
+      final response = await probe.get<dynamic>('/public-config');
+      final data = response.data;
+      if (data is Map) return Map<String, dynamic>.from(data);
+      return const {};
+    } finally {
+      probe.close(force: true);
+    }
+  }
+
+  Future<Map<String, dynamic>> connectSandbox() async {
+    if (!hasApiAddress) throw const ApiFailure('apiAddressRequired');
+    final base = apiUri(_cloudAddress!);
+    final expected = _generation + 1;
+    await clear();
+    if (expected != _generation) throw const ApiFailure('sessionExpired');
+    final generation = _generation;
+    _configure(base);
+    final response = await _dio!.post<Map<String, dynamic>>('/sandbox-session');
+    if (generation != _generation) throw const ApiFailure('sessionExpired');
+    final data = response.data;
+    final expiry =
+        DateTime.tryParse(data?['expires_at']?.toString() ?? '')?.toUtc();
+    if (data == null ||
+        data['session_token'] is! String ||
+        (data['session_token'] as String).isEmpty ||
+        expiry == null ||
+        !expiry.isAfter(DateTime.now().toUtc())) {
+      await clear();
+      throw const ApiFailure('invalidResponse');
+    }
+    _uid = data['owner']?.toString();
+    _token = data['session_token'] as String;
+    _expiry = expiry;
+    return Map<String, dynamic>.from(data);
+  }
+
   Future<void> connectCloud({
     required String idToken,
     required String uid,
@@ -420,6 +468,36 @@ class ApiClient {
           options: _options,
         )).data,
   );
+
+  Future<dynamic> postMultipart(
+    String path, {
+    Map<String, String> fields = const {},
+    List<({String field, String filename, Uint8List bytes, String? mimeType})>
+        files = const [],
+  }) => _guard(() async {
+    final form = FormData();
+    fields.forEach((key, value) => form.fields.add(MapEntry(key, value)));
+    for (final file in files) {
+      form.files.add(
+        MapEntry(
+          file.field,
+          MultipartFile.fromBytes(
+            file.bytes,
+            filename: file.filename,
+            contentType:
+                file.mimeType == null
+                    ? null
+                    : DioMediaType.parse(file.mimeType!),
+          ),
+        ),
+      );
+    }
+    return (await _ready(path).post<dynamic>(
+      path,
+      data: form,
+      options: _options,
+    )).data;
+  });
 
   Future<String> text(String path, {Map<String, dynamic>? query}) async {
     final generation = _generation;

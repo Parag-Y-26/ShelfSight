@@ -42,10 +42,17 @@ String tr(
 
 class _StringsDelegate extends LocalizationsDelegate<AppStrings> {
   const _StringsDelegate();
+  static AppStrings? _cached;
   @override
   bool isSupported(Locale locale) => locale.languageCode == 'en';
   @override
-  Future<AppStrings> load(Locale locale) async {
+  Future<AppStrings> load(Locale locale) {
+    final cached = _cached;
+    if (cached != null) return SynchronousFuture(cached);
+    return _loadFresh();
+  }
+
+  Future<AppStrings> _loadFresh() async {
     final values = <String, String>{};
     for (final module in ['core', 'retail', 'monitoring']) {
       try {
@@ -63,7 +70,9 @@ class _StringsDelegate extends LocalizationsDelegate<AppStrings> {
         if (kDebugMode) debugPrint('Localization module unavailable: $module');
       }
     }
-    return AppStrings(values);
+    final loaded = AppStrings(values);
+    if (values.isNotEmpty) _cached = loaded;
+    return loaded;
   }
 
   @override

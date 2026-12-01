@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../core/app_controller.dart';
@@ -33,6 +34,10 @@ class _ShelfScanScreenState extends ConsumerState<ShelfScanScreen>
     with WidgetsBindingObserver {
   CameraController? _camera;
   Uint8List? _photo;
+  Uint8List? _beforePhoto;
+  Uint8List? _afterPhoto;
+  Map<String, dynamic>? _auditResult;
+  bool _diffMode = false;
   String? _errorKey;
   bool _initializing = true;
   bool _busy = false;
@@ -116,6 +121,8 @@ class _ShelfScanScreenState extends ConsumerState<ShelfScanScreen>
     _cameraGeneration++;
     unawaited(_camera?.dispose());
     _photo = null;
+    _beforePhoto = null;
+    _afterPhoto = null;
     super.dispose();
   }
 
@@ -357,6 +364,302 @@ class _ShelfScanScreenState extends ConsumerState<ShelfScanScreen>
     );
   }
 
+  Future<void> _pickDiffPhoto({required bool isBefore}) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final app = ref.read(appControllerProvider);
+      final limit =
+          (app.config['limits']?['max_image_pixels'] as num?)?.toDouble() ??
+          16000000;
+      final file = await _picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: math.sqrt(limit),
+        maxHeight: math.sqrt(limit),
+        requestFullMetadata: false,
+      );
+      if (file == null || !mounted) return;
+      final raw = await file.readAsBytes();
+      if (kIsWeb ||
+          defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) {
+        await deleteTempPhoto(file.path);
+      }
+      if (!mounted) return;
+      final bytes = await compute(prepareShelfImage, {
+        'bytes': raw,
+        'max_bytes': (app.config['limits']?['max_image_bytes'] as num?)
+                ?.toInt() ??
+            5242880,
+        'max_pixels': limit.toInt(),
+      });
+      if (!mounted) return;
+      setState(() {
+        if (isBefore) {
+          _beforePhoto = bytes;
+        } else {
+          _afterPhoto = bytes;
+        }
+        _auditResult = null;
+        _errorKey = null;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _errorKey = 'rsCaptureFailed');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _loadSampleMallPhotosAndAudit() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _errorKey = null;
+      _auditResult = null;
+    });
+    try {
+      final beforeData = await rootBundle.load('assets/demo/bay_before.jpg');
+      final afterData = await rootBundle.load('assets/demo/bay_after.jpg');
+      if (!mounted) return;
+      setState(() {
+        _beforePhoto = beforeData.buffer.asUint8List();
+        _afterPhoto = afterData.buffer.asUint8List();
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _errorKey = 'rsCaptureFailed';
+          _busy = false;
+        });
+      }
+      return;
+    }
+    await _runDiffAudit(alreadyBusy: true);
+  }
+
+  Future<void> _runDiffAudit({bool alreadyBusy = false}) async {
+    final app = ref.read(appControllerProvider);
+    final storeId = app.store?['id']?.toString();
+    final shelfId = _shelfId(app);
+    final before = _beforePhoto;
+    final after = _afterPhoto;
+    final generation = app.identityGeneration;
+    if ((!alreadyBusy && _busy) ||
+        storeId == null ||
+        shelfId == null ||
+        before == null ||
+        after == null) {
+      if (alreadyBusy && mounted) setState(() => _busy = false);
+      return;
+    }
+    if (!alreadyBusy) {
+      setState(() {
+        _busy = true;
+        _errorKey = null;
+        _auditResult = null;
+      });
+    }
+    try {
+      final result = await app.repository.postMultipart(
+        '/stores/${Uri.encodeComponent(storeId)}/shelves/${Uri.encodeComponent(shelfId)}/audit-diff',
+        files: [
+          (
+            field: 'before',
+            filename: 'bay_before.jpg',
+            bytes: before,
+            mimeType: 'image/jpeg',
+          ),
+          (
+            field: 'after',
+            filename: 'bay_after.jpg',
+            bytes: after,
+            mimeType: 'image/jpeg',
+          ),
+        ],
+      );
+      if (!mounted ||
+          app.identityGeneration != generation ||
+          app.store?['id']?.toString() != storeId) {
+        return;
+      }
+      final parsed = Map<String, dynamic>.from(result as Map);
+      app.ledgerChanged();
+      app.recordShelfScan(
+        provider: parsed['source']?.toString() ?? 'gemini',
+        shelfId: shelfId,
+      );
+      setState(() => _auditResult = parsed);
+    } catch (error) {
+      if (mounted) {
+        final message = friendlyError(error);
+        setState(
+          () =>
+              _errorKey =
+                  message == 'unexpectedError' ? 'rsScanFailed' : message,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _buildDiffPreview(
+    BuildContext context,
+    String title,
+    Uint8List? bytes,
+    String buttonLabel,
+    VoidCallback? onPick,
+  ) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          title,
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: Tokens.xs),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(Tokens.md),
+          child: AspectRatio(
+            aspectRatio: 4 / 3,
+            child: ColoredBox(
+              color: theme.colorScheme.surfaceContainerHighest,
+              child:
+                  bytes != null
+                      ? Image.memory(bytes, fit: BoxFit.cover)
+                      : const Center(
+                        child: Icon(Icons.photo_outlined, size: 42),
+                      ),
+            ),
+          ),
+        ),
+        const SizedBox(height: Tokens.xs),
+        OutlinedButton.icon(
+          onPressed: onPick,
+          icon: const Icon(Icons.upload_file_outlined),
+          label: Text(buttonLabel),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAuditResults(BuildContext context, Map<String, dynamic> audit) {
+    final theme = Theme.of(context);
+    final items =
+        (audit['items'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+    final priorities =
+        (audit['restock_priority'] as List? ?? const [])
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList();
+    final outCount = audit['out_of_shelf_count']?.toString() ?? '0';
+    final misplacedCount = audit['misplaced_count']?.toString() ?? '0';
+    final summary = audit['reasoning_summary']?.toString() ?? '';
+    final eventId = audit['event_id']?.toString();
+
+    return InfoCard(
+      key: const ValueKey('planogram-audit-results'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: Tokens.sm,
+            runSpacing: Tokens.sm,
+            children: [
+              Chip(
+                avatar: const Icon(
+                  Icons.warning_amber_rounded,
+                  color: Tokens.danger,
+                  size: 18,
+                ),
+                label: Text('${tr(context, 'rsOutOfShelfCount')}: $outCount'),
+              ),
+              Chip(
+                avatar: const Icon(
+                  Icons.swap_horiz,
+                  color: Tokens.warning,
+                  size: 18,
+                ),
+                label: Text(
+                  '${tr(context, 'rsMisplacedCount')}: $misplacedCount',
+                ),
+              ),
+              if (eventId != null && eventId.isNotEmpty)
+                Chip(
+                  avatar: const Icon(Icons.receipt_long_outlined, size: 18),
+                  label: Text(
+                    tr(context, 'rsAuditEventCitation', {'id': eventId}),
+                  ),
+                ),
+            ],
+          ),
+          if (summary.isNotEmpty) ...[
+            const SizedBox(height: Tokens.sm),
+            Text(summary, style: theme.textTheme.bodyMedium),
+          ],
+          if (priorities.isNotEmpty) ...[
+            const SizedBox(height: Tokens.sm),
+            Text(
+              '${tr(context, 'rsRestockPriority')}: ${priorities.join(', ')}',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: Tokens.teal,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+          if (items.isNotEmpty) ...[
+            const Divider(height: Tokens.lg),
+            for (final item in items)
+              Padding(
+                padding: const EdgeInsets.only(bottom: Tokens.sm),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item['sku_name']?.toString() ?? '',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            tr(context, 'rsBeforeAfterDelta', {
+                              'before':
+                                  item['before_facings']?.toString() ?? '0',
+                              'after': item['after_facings']?.toString() ?? '0',
+                              'delta': item['delta']?.toString() ?? '0',
+                            }),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: Tokens.muted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: Tokens.sm),
+                    Chip(
+                      label: Text(
+                        item['status']?.toString() ?? '',
+                        style: theme.textTheme.labelSmall,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = ref.watch(appControllerProvider);
@@ -368,150 +671,269 @@ class _ShelfScanScreenState extends ConsumerState<ShelfScanScreen>
             : matching.first['name']?.toString() ?? tr(context, 'rsShelfScan');
     final theme = Theme.of(context);
     final camera = _camera;
+    final supportsDiffAudit = !app.isStandalone && !widget.direct;
+    final diffActive = supportsDiffAudit && _diffMode;
     return AppBackGuard(
       child: PageScaffold(
         title: shelfName,
         actions: [
-          if (_photo != null)
+          if (!diffActive && _photo != null)
             IconButton(
               onPressed: _busy ? null : _retake,
               tooltip: tr(context, 'rsRetake'),
               icon: const Icon(Icons.refresh),
             ),
         ],
-        bottom: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            BrandButton(
-              label: tr(
-                context,
-                _busy
-                    ? 'rsPleaseWait'
-                    : _photo == null
-                    ? 'rsCaptureShelf'
-                    : 'rsIdentifyProducts',
-              ),
-              icon:
-                  _photo == null
-                      ? Icons.camera_alt_outlined
-                      : Icons.auto_awesome_outlined,
-              onPressed:
-                  _busy ||
-                          (!widget.direct && shelfId == null) ||
-                          (_photo == null &&
-                              (camera == null || !camera.value.isInitialized))
-                      ? null
-                      : _photo == null
-                      ? _capture
-                      : _identify,
-            ),
-            const SizedBox(height: Tokens.sm),
-            TextButton(
-              onPressed: _busy || shelfId == null ? null : _manual,
-              child: Text(tr(context, 'rsEnterManually')),
-            ),
-          ],
-        ),
+        bottom:
+            diffActive
+                ? BrandButton(
+                  key: const ValueKey('run-diff-audit-button'),
+                  label: tr(
+                    context,
+                    _busy ? 'rsPleaseWait' : 'rsRunDiffAudit',
+                  ),
+                  icon: Icons.compare_outlined,
+                  onPressed:
+                      _busy ||
+                              shelfId == null ||
+                              _beforePhoto == null ||
+                              _afterPhoto == null
+                          ? null
+                          : () => _runDiffAudit(),
+                )
+                : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    BrandButton(
+                      label: tr(
+                        context,
+                        _busy
+                            ? 'rsPleaseWait'
+                            : _photo == null
+                            ? 'rsCaptureShelf'
+                            : 'rsIdentifyProducts',
+                      ),
+                      icon:
+                          _photo == null
+                              ? Icons.camera_alt_outlined
+                              : Icons.auto_awesome_outlined,
+                      onPressed:
+                          _busy ||
+                                  (!widget.direct && shelfId == null) ||
+                                  (_photo == null &&
+                                      (camera == null ||
+                                          !camera.value.isInitialized))
+                              ? null
+                              : _photo == null
+                              ? _capture
+                              : _identify,
+                    ),
+                    const SizedBox(height: Tokens.sm),
+                    TextButton(
+                      onPressed: _busy || shelfId == null ? null : _manual,
+                      child: Text(tr(context, 'rsEnterManually')),
+                    ),
+                  ],
+                ),
         child: ListView(
           padding: const EdgeInsets.all(Tokens.md),
           children: [
-            InfoCard(child: Text(tr(context, 'scanPrivacyBanner'))),
-            ProviderBadge(shelfId: shelfId, direct: widget.direct),
-            OutlinedButton.icon(
-              onPressed: _busy ? null : _gallery,
-              icon: const Icon(Icons.photo_library_outlined),
-              label: Text(tr(context, 'chooseGallery')),
-            ),
-            Text(
-              tr(context, 'rsScanHeading'),
-              style: theme.textTheme.headlineSmall,
-            ),
-            const SizedBox(height: Tokens.sm),
-            Text(
-              tr(context, 'rsScanGuidance'),
-              style: theme.textTheme.bodyMedium,
-            ),
-            const SizedBox(height: Tokens.lg),
-            if (!widget.direct && shelfId == null) ...[
-              EmptyState(
-                message: tr(context, 'rsSetupBeforeScan'),
-                icon: Icons.storefront_outlined,
-              ),
-              BrandButton(
-                label: tr(context, 'rsStoreSetup'),
-                onPressed: () => context.go('/setup'),
-              ),
-            ] else
-              ClipRRect(
-                borderRadius: BorderRadius.circular(Tokens.radius),
-                child: AspectRatio(
-                  aspectRatio: 3 / 4,
-                  child: ColoredBox(
-                    color: theme.colorScheme.surfaceContainerHighest,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        if (_photo != null)
-                          Image.memory(_photo!, fit: BoxFit.contain)
-                        else if (camera != null && camera.value.isInitialized)
-                          Center(
-                            child: AspectRatio(
-                              aspectRatio: camera.value.aspectRatio,
-                              child: CameraPreview(camera),
-                            ),
-                          )
-                        else
-                          Center(
-                            child:
-                                _initializing
-                                    ? const CircularProgressIndicator()
-                                    : Icon(
-                                      Icons.no_photography_outlined,
-                                      size: Tokens.xl * 2,
-                                    ),
-                          ),
-                        if (_busy)
-                          ColoredBox(
-                            color: theme.colorScheme.surface.withValues(
-                              alpha: 0.7,
-                            ),
-                            child: const Center(
-                              child: CircularProgressIndicator(),
-                            ),
-                          ),
-                      ],
-                    ),
+            if (supportsDiffAudit) ...[
+              SegmentedButton<bool>(
+                key: const ValueKey('scan-mode-toggle'),
+                segments: [
+                  ButtonSegment<bool>(
+                    value: false,
+                    label: Text(tr(context, 'rsSingleBayScan')),
+                    icon: const Icon(Icons.camera_alt_outlined),
                   ),
-                ),
-              ),
-            const SizedBox(height: Tokens.md),
-            if (_errorKey != null) ...[
-              ErrorNotice(message: tr(context, _errorKey!)),
-              if (_photo == null)
-                TextButton.icon(
-                  onPressed: _initializing ? null : _initializeCamera,
-                  icon: const Icon(Icons.refresh),
-                  label: Text(tr(context, 'rsRetryCamera')),
-                ),
-            ],
-            InfoCard(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    Icons.privacy_tip_outlined,
-                    color: theme.colorScheme.primary,
-                  ),
-                  const SizedBox(width: Tokens.md),
-                  Expanded(
-                    child: Text(
-                      tr(context, 'rsScanPrivacy'),
-                      style: theme.textTheme.bodySmall,
-                    ),
+                  ButtonSegment<bool>(
+                    value: true,
+                    label: Text(tr(context, 'rsPlanogramDiffAudit')),
+                    icon: const Icon(Icons.compare_outlined),
                   ),
                 ],
+                selected: {_diffMode},
+                onSelectionChanged:
+                    _busy
+                        ? null
+                        : (selected) {
+                          if (selected.isNotEmpty) {
+                            setState(() {
+                              _diffMode = selected.first;
+                              _errorKey = null;
+                            });
+                          }
+                        },
               ),
-            ),
+              const SizedBox(height: Tokens.md),
+            ],
+            InfoCard(child: Text(tr(context, 'scanPrivacyBanner'))),
+            ProviderBadge(shelfId: shelfId, direct: widget.direct),
+            if (diffActive) ...[
+              if (shelfId == null) ...[
+                EmptyState(
+                  message: tr(context, 'rsSetupBeforeScan'),
+                  icon: Icons.storefront_outlined,
+                ),
+                BrandButton(
+                  label: tr(context, 'rsStoreSetup'),
+                  onPressed: () => context.go('/setup'),
+                ),
+              ] else ...[
+                BrandButton(
+                  key: const ValueKey('load-sample-bay-photos'),
+                  label: tr(context, 'rsLoadSampleMallPhotos'),
+                  icon: Icons.photo_library_outlined,
+                  outlined: true,
+                  onPressed: _busy ? null : _loadSampleMallPhotosAndAudit,
+                ),
+                const SizedBox(height: Tokens.md),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final beforeCard = _buildDiffPreview(
+                      context,
+                      tr(context, 'rsBeforeBay'),
+                      _beforePhoto,
+                      tr(context, 'rsPickBeforeBay'),
+                      _busy ? null : () => _pickDiffPhoto(isBefore: true),
+                    );
+                    final afterCard = _buildDiffPreview(
+                      context,
+                      tr(context, 'rsAfterBay'),
+                      _afterPhoto,
+                      tr(context, 'rsPickAfterBay'),
+                      _busy ? null : () => _pickDiffPhoto(isBefore: false),
+                    );
+                    if (constraints.maxWidth >= 520) {
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(child: beforeCard),
+                          const SizedBox(width: Tokens.md),
+                          Expanded(child: afterCard),
+                        ],
+                      );
+                    }
+                    return Column(
+                      children: [
+                        beforeCard,
+                        const SizedBox(height: Tokens.md),
+                        afterCard,
+                      ],
+                    );
+                  },
+                ),
+                if (_busy) ...[
+                  const SizedBox(height: Tokens.md),
+                  const Center(child: CircularProgressIndicator()),
+                ],
+                if (_errorKey != null) ...[
+                  const SizedBox(height: Tokens.md),
+                  ErrorNotice(message: tr(context, _errorKey!)),
+                ],
+                if (_auditResult case final audit?) ...[
+                  const SizedBox(height: Tokens.md),
+                  _buildAuditResults(context, audit),
+                ],
+              ],
+            ] else ...[
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _gallery,
+                icon: const Icon(Icons.photo_library_outlined),
+                label: Text(tr(context, 'chooseGallery')),
+              ),
+              Text(
+                tr(context, 'rsScanHeading'),
+                style: theme.textTheme.headlineSmall,
+              ),
+              const SizedBox(height: Tokens.sm),
+              Text(
+                tr(context, 'rsScanGuidance'),
+                style: theme.textTheme.bodyMedium,
+              ),
+              const SizedBox(height: Tokens.lg),
+              if (!widget.direct && shelfId == null) ...[
+                EmptyState(
+                  message: tr(context, 'rsSetupBeforeScan'),
+                  icon: Icons.storefront_outlined,
+                ),
+                BrandButton(
+                  label: tr(context, 'rsStoreSetup'),
+                  onPressed: () => context.go('/setup'),
+                ),
+              ] else
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(Tokens.radius),
+                  child: AspectRatio(
+                    aspectRatio: 3 / 4,
+                    child: ColoredBox(
+                      color: theme.colorScheme.surfaceContainerHighest,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (_photo != null)
+                            Image.memory(_photo!, fit: BoxFit.contain)
+                          else if (camera != null && camera.value.isInitialized)
+                            Center(
+                              child: AspectRatio(
+                                aspectRatio: camera.value.aspectRatio,
+                                child: CameraPreview(camera),
+                              ),
+                            )
+                          else
+                            Center(
+                              child:
+                                  _initializing
+                                      ? const CircularProgressIndicator()
+                                      : Icon(
+                                        Icons.no_photography_outlined,
+                                        size: Tokens.xl * 2,
+                                      ),
+                            ),
+                          if (_busy)
+                            ColoredBox(
+                              color: theme.colorScheme.surface.withValues(
+                                alpha: 0.7,
+                              ),
+                              child: const Center(
+                                child: CircularProgressIndicator(),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: Tokens.md),
+              if (_errorKey != null) ...[
+                ErrorNotice(message: tr(context, _errorKey!)),
+                if (_photo == null)
+                  TextButton.icon(
+                    onPressed: _initializing ? null : _initializeCamera,
+                    icon: const Icon(Icons.refresh),
+                    label: Text(tr(context, 'rsRetryCamera')),
+                  ),
+              ],
+              InfoCard(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.privacy_tip_outlined,
+                      color: theme.colorScheme.primary,
+                    ),
+                    const SizedBox(width: Tokens.md),
+                    Expanded(
+                      child: Text(
+                        tr(context, 'rsScanPrivacy'),
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: Tokens.lg),
           ],
         ),

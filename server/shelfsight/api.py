@@ -5,17 +5,30 @@ import json
 import math
 import secrets
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 import cv2
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartParser
 from starlette.websockets import WebSocketDisconnect
 
 from .analytics import export_csv, parse_time, summarize
@@ -23,6 +36,7 @@ from .config import BusinessConfig, Settings
 from .db import Database, utc_now
 from .laya_router import LayaDecisionService
 from .providers import (
+    MAX_COPILOT_AUDIO_BYTES,
     AutonomousDecisionEngine,
     CatalogRepository,
     Detector,
@@ -32,6 +46,7 @@ from .providers import (
     base64_image,
     decode_image,
 )
+from .sandbox import seed_sandbox_store
 from .schemas import (
     CalibrationInput,
     CloudSessionInput,
@@ -42,6 +57,7 @@ from .schemas import (
     ItemPatch,
     MonitoringInput,
     PairInput,
+    PlanogramAuditOutput,
     PlanogramInput,
     ProductInput,
     ProductPatch,
@@ -162,6 +178,7 @@ def create_app(
         vision_providers[name] = OpenAICompatibleVisionModel(provider_settings, config)
     if settings.vision_provider == "openai-compatible":
         vision_providers["configured"] = OpenAICompatibleVisionModel(settings, config)
+    gemini_copilot = vision_providers["gemini"]
     if vision is not None:
         vision_providers = {"injected": vision}
 
@@ -185,6 +202,9 @@ def create_app(
     decision = AutonomousDecisionEngine(laya, ai_router)
     injected_vision = vision if "injected" in vision_providers else None
     limiter = RateLimiter()
+    # Public traffic must never drain the shared AI quota or spam ephemeral stores.
+    ai_limiter = RateLimiter(limit=10)
+    sandbox_limiter = RateLimiter(limit=10)
     runtimes: dict[str, MonitorRuntime] = {}
     # Serialize runtime admission with deletion while frame locks are awaited.
     owner_monitor_locks: dict[str, asyncio.Lock] = {}
@@ -303,12 +323,19 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
-    app.add_middleware(BoundedBody, maximum=config.data["limits"]["max_image_bytes"] * 4 // 3 + 65536)
+    # Two bay photos may be uploaded together; still reject oversized chunked bodies early.
+    multipart_limit = config.data["limits"]["max_image_bytes"] * 2 + 65536
+    # Starlette spools any file part above 1 MB to an OS temp file before endpoint code
+    # runs. Keep every accepted bay photo in memory by matching the body cap.
+    MultiPartParser.spool_max_size = multipart_limit
+    app.add_middleware(BoundedBody, maximum=multipart_limit)
     app.state.db, app.state.config, app.state.sessions = db, config, sessions
     app.state.runtimes, app.state.detector = runtimes, detector
     app.state.verifier = verifier
     app.state.vision_providers = vision_providers
+    app.state.gemini_copilot = gemini_copilot
     app.state.ai_router, app.state.decision_engine = ai_router, decision
+    app.state.limiters = {"pairing": limiter, "sandbox": sandbox_limiter, "ai": ai_limiter}
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
@@ -331,6 +358,9 @@ def create_app(
         return sessions.resolve(bearer(authorization))["owner_uid"]
 
     Owner = Annotated[str, Depends(owner)]
+
+    def client_peer(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
 
     def check_options(data: dict):
         for field, group in (
@@ -358,11 +388,15 @@ def create_app(
     def health():
         return {"status": "ok", "version": "0.1.0"}
 
+    @app.get("/v1/public-config")
+    def public_config():
+        return {"cloud_mode": settings.cloud_mode, "sandbox_mode": settings.sandbox_mode}
+
     @app.post("/v1/pair")
     def pair(
         payload: PairInput, request: Request, authorization: Annotated[str | None, Header()] = None
     ):
-        limiter.check(request.client.host if request.client else "unknown")
+        limiter.check(client_peer(request))
         uid = app.state.verifier.verify(bearer(authorization))
         return {
             **sessions.pair(payload.pairing_secret, uid, payload.device_name),
@@ -377,9 +411,25 @@ def create_app(
     ):
         if not settings.cloud_mode:
             raise HTTPException(404, "Cloud login is disabled on the local server")
-        limiter.check(request.client.host if request.client else "unknown")
+        limiter.check(client_peer(request))
         uid = app.state.verifier.verify(bearer(authorization))
         return {**sessions.issue_authenticated(uid, payload.device_name), "capabilities": capabilities()}
+
+    @app.post("/v1/sandbox-session")
+    def sandbox_session(request: Request):
+        if not settings.sandbox_mode:
+            raise HTTPException(404, "Judge sandbox is disabled on this deployment")
+        sandbox_limiter.check(client_peer(request))
+        # Every judge gets a fresh 64-bit owner suffix; no shared demo account exists.
+        owner_id = f"sandbox_{uuid.uuid4().hex[:16]}"
+        store = seed_sandbox_store(db, config, owner_id)
+        return {
+            **sessions.issue_authenticated(owner_id, "Judge Sandbox"),
+            "owner": owner_id,
+            "store_id": store["id"],
+            "store": store,
+            "capabilities": capabilities(),
+        }
 
     @app.get("/v1/session")
     def current_session(uid: Owner, authorization: Annotated[str | None, Header()] = None):
@@ -790,12 +840,14 @@ def create_app(
     @app.post("/v1/stores/{store_id}/scan")
     async def scan(
         store_id: str,
+        request: Request,
         uid: Owner,
         file: UploadFile = File(...),
         shelf_id: str | None = None,
         active_ai_provider: str | None = None,
         execution_mode: str | None = None,
     ):
+        ai_limiter.check(client_peer(request))
         store = db.get("store", store_id, uid)
         shelf = db.get("shelf", shelf_id, uid) if shelf_id else None
         if shelf and shelf["store_id"] != store_id:
@@ -852,6 +904,74 @@ def create_app(
             "candidates": candidates,
             "source": getattr(selected_vision, "source", effective["active_ai_provider"]),
             "warning": "Review every candidate and enter quantities; identification may be incorrect",
+        }
+
+    @app.post("/v1/stores/{store_id}/shelves/{shelf_id}/audit-diff")
+    async def audit_diff(
+        store_id: str,
+        shelf_id: str,
+        uid: Owner,
+        before: UploadFile = File(...),
+        after: UploadFile = File(...),
+    ):
+        # Owner isolation comes before reading or decoding either uploaded photo.
+        db.get("store", store_id, uid)
+        shelf = db.get("shelf", shelf_id, uid)
+        if shelf["store_id"] != store_id:
+            raise HTTPException(404, "Shelf is unavailable")
+        limiter.check(f"audit:{uid}")
+        if "injected" in vision_providers:
+            audit_model = vision_providers["injected"]
+            if not hasattr(audit_model, "audit_bay_diff"):
+                raise HTTPException(
+                    503, "Selected vision provider does not support planogram audit"
+                )
+        else:
+            audit_model = app.state.gemini_copilot
+        if not audit_model.available:
+            raise HTTPException(503, audit_model.reason)
+        try:
+            maximum = config.data["limits"]["max_image_bytes"] + 1
+            before_raw = await before.read(maximum)
+            after_raw = await after.read(maximum)
+        finally:
+            await before.close()
+            await after.close()
+        async with scan_lock:
+            # Decode both photos in memory only; no image bytes are written or logged.
+            await run_in_threadpool(decode_image, before_raw, config)
+            await run_in_threadpool(decode_image, after_raw, config)
+            result = await run_in_threadpool(
+                audit_model.audit_bay_diff,
+                before_raw,
+                after_raw,
+                shelf_name=shelf.get("name", ""),
+            )
+        try:
+            parsed = PlanogramAuditOutput.model_validate(result)
+        except ValidationError as exc:
+            raise HTTPException(502, "Vision provider returned an invalid planogram audit") from exc
+        # The durable event carries only counts and a text summary, never the images or item rows.
+        event = db.event(
+            uid,
+            store_id,
+            "planogram_audit",
+            {
+                "shelf_id": shelf_id,
+                "shelf_name": shelf.get("name"),
+                "out_of_shelf_count": parsed.out_of_shelf_count,
+                "misplaced_count": parsed.misplaced_count,
+                "item_count": len(parsed.items),
+                "summary": parsed.reasoning_summary,
+                "owner_uid": uid,
+                **provenance(),
+            },
+        )
+        return {
+            **parsed.model_dump(),
+            "shelf_id": shelf_id,
+            "event_id": event["id"],
+            "source": getattr(audit_model, "source", "gemini"),
         }
 
     @app.post("/v1/stores/{store_id}/calibrations", status_code=201)
@@ -1199,10 +1319,158 @@ def create_app(
         return {"items": values}
 
     @app.post("/v1/stores/{store_id}/decisions")
-    async def decisions(store_id: str, uid: Owner):
+    async def decisions(store_id: str, request: Request, uid: Owner):
         db.get("store", store_id, uid)
+        ai_limiter.check(client_peer(request))
         limiter.check(f"decisions:{uid}")
         return await run_in_threadpool(decision.decide, db, uid, store_id)
+
+    def build_copilot_context(store: dict, uid: str) -> dict:
+        store_id = store["id"]
+        floors = db.list("floor", uid, store_id)
+        shelves = db.list("shelf", uid, store_id)
+        products = {product["id"]: product for product in db.list("product", uid, store_id)}
+        items = db.list("item", uid, store_id)
+        floor_names = {floor["id"]: floor["name"] for floor in floors}
+        shelf_map = {shelf["id"]: shelf for shelf in shelves}
+
+        shelf_rows = [
+            {
+                "id": shelf["id"],
+                "name": shelf["name"],
+                "floor_id": shelf.get("floor_id"),
+                "floor_name": floor_names.get(shelf.get("floor_id", ""), "Unknown Floor"),
+                "rows": shelf.get("rows"),
+                "low_stock_threshold": config.thresholds(store, shelf)["low_stock_threshold"],
+            }
+            for shelf in shelves
+        ]
+        sku_rows = []
+        low_stock_items = []
+        for item in items:
+            shelf = shelf_map.get(item.get("shelf_id", ""), {})
+            product = products.get(item.get("product_id", ""), {})
+            threshold = config.thresholds(store, shelf or None)["low_stock_threshold"]
+            is_low = item["quantity"] <= threshold
+            row = {
+                "item_id": item["id"],
+                "product_id": item.get("product_id"),
+                "sku_name": product.get("name", "Unknown SKU"),
+                "barcode": product.get("barcode"),
+                "brand": product.get("brand"),
+                "category": product.get("category"),
+                "shelf_id": item.get("shelf_id"),
+                "shelf_name": shelf.get("name", "Unknown Shelf"),
+                "floor_name": floor_names.get(shelf.get("floor_id", ""), "Unknown Floor"),
+                "row": item.get("row"),
+                "slot": item.get("slot"),
+                "quantity": item["quantity"],
+                "low_stock_threshold": threshold,
+                "is_low_stock": is_low,
+            }
+            sku_rows.append(row)
+            if is_low:
+                low_stock_items.append(row)
+
+        recent_events = [
+            {
+                "id": event["id"],
+                "type": event["type"],
+                "shelf_id": event.get("shelf_id"),
+                "shelf_name": shelf_map.get(event.get("shelf_id", ""), {}).get("name"),
+                "server_timestamp": event.get("server_timestamp"),
+                "started_at": event.get("started_at"),
+                "ended_at": event.get("ended_at"),
+                "dwell_seconds": event.get("dwell_seconds"),
+                "incomplete": event.get("incomplete"),
+                "provenance": event.get("provenance"),
+                **{
+                    key: event[key]
+                    for key in (
+                        "summary",
+                        "out_of_shelf_count",
+                        "misplaced_count",
+                        "item_count",
+                        "findings",
+                        "mismatches",
+                    )
+                    if key in event
+                },
+            }
+            for event in db.events(uid, store_id, limit=1000)
+            if event.get("provenance") != "labeled_replay"
+            and event.get("type") in {"visit", "planogram_audit"}
+        ][-100:]
+
+        return {
+            "store": {
+                "id": store["id"],
+                "name": store["name"],
+                "type_id": store.get("type_id"),
+                "goal_id": store.get("goal_id"),
+                "currency": store.get("currency"),
+                "unit": store.get("unit"),
+                "timezone": store.get("timezone"),
+            },
+            "floors": [
+                {
+                    "id": floor["id"],
+                    "name": floor["name"],
+                    "width": floor.get("width"),
+                    "length": floor.get("length"),
+                }
+                for floor in floors
+            ],
+            "shelves": shelf_rows,
+            "inventory": sku_rows,
+            "low_stock_items": low_stock_items,
+            "events": recent_events,
+        }
+
+    @app.post("/v1/stores/{store_id}/copilot")
+    async def floor_copilot(
+        store_id: str,
+        request: Request,
+        uid: Owner,
+        language: Annotated[Literal["en", "hi", "mr"], Form()] = "en",
+        question: Annotated[str | None, Form()] = None,
+        audio: UploadFile | None = File(None),
+    ):
+        store = db.get("store", store_id, uid)
+        ai_limiter.check(client_peer(request))
+        ai_limiter.check(f"copilot:{uid}")
+        audio_bytes: bytes | None = None
+        audio_mime = "audio/webm"
+        if audio is not None:
+            try:
+                raw_audio = await audio.read(MAX_COPILOT_AUDIO_BYTES + 1)
+            finally:
+                await audio.close()
+            if len(raw_audio) > MAX_COPILOT_AUDIO_BYTES:
+                raise HTTPException(413, "Audio recording exceeds the 2 MB limit")
+            if raw_audio:
+                audio_bytes = raw_audio
+                audio_mime = audio.content_type or "audio/webm"
+        if not (question or "").strip() and not audio_bytes:
+            raise HTTPException(422, "Provide a question or voice recording")
+        context = build_copilot_context(store, uid)
+        copilot_model = (
+            vision_providers["injected"]
+            if "injected" in vision_providers
+            and hasattr(vision_providers["injected"], "ask_floor_copilot")
+            else app.state.gemini_copilot
+        )
+        try:
+            return await run_in_threadpool(
+                copilot_model.ask_floor_copilot,
+                language=language,
+                owner_store_context=context,
+                question_text=question,
+                audio_bytes=audio_bytes,
+                audio_mime=audio_mime,
+            )
+        finally:
+            audio_bytes = None
 
     def default_range(start: str | None, end: str | None) -> tuple[str, str]:
         # The range is half-open. Include writes on the current Windows clock

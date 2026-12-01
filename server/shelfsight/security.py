@@ -67,9 +67,11 @@ def bearer(header: str | None) -> str:
 
 
 class RateLimiter:
-    """Bound pairing guesses per peer; bounded memory, no identifying data in logs."""
+    """Bound requests per peer; bounded memory, no identifying data in logs."""
 
-    def __init__(self):
+    def __init__(self, limit: int = 10, window_seconds: float = 60.0):
+        self.limit = limit
+        self.window_seconds = window_seconds
         self.entries: dict[str, deque] = defaultdict(deque)
         self.lock = threading.Lock()
 
@@ -78,17 +80,19 @@ class RateLimiter:
         with self.lock:
             if len(self.entries) >= 4096:
                 stale = [
-                    key for key, values in self.entries.items() if not values or values[-1] < now - 60
+                    key
+                    for key, values in self.entries.items()
+                    if not values or values[-1] < now - self.window_seconds
                 ]
                 for key in stale:
                     del self.entries[key]
                 if len(self.entries) >= 4096 and peer not in self.entries:
-                    raise HTTPException(429, "Pairing is busy; retry shortly")
+                    raise HTTPException(429, "Server is busy; retry shortly")
             values = self.entries[peer]
-            while values and values[0] < now - 60:
+            while values and values[0] < now - self.window_seconds:
                 values.popleft()
-            if len(values) >= 10:
-                raise HTTPException(429, "Too many pairing attempts; retry shortly")
+            if len(values) >= self.limit:
+                raise HTTPException(429, "Too many requests; retry shortly")
             values.append(now)
 
 

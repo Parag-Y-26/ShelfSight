@@ -1,5 +1,5 @@
 # Explicit upload allowlist; intentionally do not include .gitignore.
-# Only API source and the canonical business configuration are uploaded.
+# Uploads API source, canonical configuration, and Flutter Web build inputs.
 *
 !Dockerfile
 !.dockerignore
@@ -10,8 +10,14 @@
 !server/shelfsight/
 !server/shelfsight/*.py
 !app/
+!app/pubspec.yaml
+!app/pubspec.lock
+!app/lib/
+!app/lib/**
+!app/web/
+!app/web/**
 !app/assets/
-!app/assets/defaults.json
+!app/assets/**
 **/__pycache__/**
 **/.env
 **/.env.*
@@ -24,4 +30,11 @@
 **/*.sqlite*
 **/*.tflite
 **/*.apk
+**/build/
 **/build/**
+**/.dart_tool/
+**/.dart_tool/**
+**/.venv/
+**/.venv/**
+runtime/
+runtime/**

@@ -36,6 +36,7 @@ final _routerProvider = Provider<GoRouter>((ref) {
     },
     routes: [
       GoRoute(path: '/login', builder: (_, _) => const AuthScreen()),
+      GoRoute(path: '/auth', redirect: (_, _) => '/login'),
       GoRoute(
         path: '/ai-scan',
         builder: (_, _) => const ShelfScanScreen(direct: true),
@@ -53,6 +54,7 @@ final _routerProvider = Provider<GoRouter>((ref) {
         builder: (_, _) => const CloudConnectionScreen(),
       ),
       GoRoute(path: '/home', builder: (_, _) => const DashboardScreen()),
+      GoRoute(path: '/dashboard', redirect: (_, _) => '/home'),
       GoRoute(path: '/settings', builder: (_, _) => const SettingsScreen()),
       GoRoute(path: '/setup', builder: (_, _) => const StoreSetupScreen()),
       GoRoute(

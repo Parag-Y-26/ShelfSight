@@ -46,6 +46,8 @@ String authErrorKeyFor(String message) {
   return 'loginFailed';
 }
 
+enum _AuthErrorTarget { form, sandbox, standalone }
+
 class AuthScreen extends ConsumerStatefulWidget {
   const AuthScreen({super.key});
   @override
@@ -61,6 +63,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   bool _showPassword = false;
   bool _working = false;
   String? _error;
+  String? _sandboxError;
+  String? _standaloneError;
   String? _notice;
 
   static const _demoEnabled = bool.fromEnvironment(
@@ -84,11 +88,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   Future<void> _action(
     Future<void> Function() action, {
     bool reset = false,
+    _AuthErrorTarget errorTarget = _AuthErrorTarget.form,
   }) async {
     if (_working) return;
     setState(() {
       _working = true;
       _error = null;
+      _sandboxError = null;
+      _standaloneError = null;
       _notice = null;
     });
     try {
@@ -99,7 +106,19 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         setState(() => _error = authErrorKeyFor(e.message));
       }
     } catch (e) {
-      if (mounted) setState(() => _error = friendlyError(e));
+      if (mounted) {
+        final key = friendlyError(e);
+        setState(() {
+          switch (errorTarget) {
+            case _AuthErrorTarget.sandbox:
+              _sandboxError = key;
+            case _AuthErrorTarget.standalone:
+              _standaloneError = key;
+            case _AuthErrorTarget.form:
+              _error = key;
+          }
+        });
+      }
     } finally {
       if (mounted) setState(() => _working = false);
     }
@@ -168,6 +187,64 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   ).textTheme.titleMedium?.copyWith(color: Tokens.muted),
                 ),
                 const SizedBox(height: Tokens.xl),
+                if (controller.sandboxModeAvailable) ...[
+                  InfoCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.shield_outlined,
+                              color: Tokens.teal,
+                            ),
+                            const SizedBox(width: Tokens.sm),
+                            Expanded(
+                              child: Text(
+                                tr(context, 'sandboxLaunchTitle'),
+                                style: Theme.of(context).textTheme.titleLarge
+                                    ?.copyWith(fontWeight: FontWeight.w800),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: Tokens.xs),
+                        Text(
+                          tr(context, 'sandboxLaunchSubtitle'),
+                          style: const TextStyle(color: Tokens.muted),
+                        ),
+                        if (_sandboxError != null) ...[
+                          const SizedBox(height: Tokens.sm),
+                          ErrorNotice(message: tr(context, _sandboxError!)),
+                        ],
+                        const SizedBox(height: Tokens.md),
+                        BrandButton(
+                          key: const ValueKey('launch-sandbox-button'),
+                          label: tr(
+                            context,
+                            _working
+                                ? 'sandboxStarting'
+                                : 'sandboxLaunchAction',
+                          ),
+                          icon:
+                              _working
+                                  ? Icons.hourglass_top
+                                  : Icons.rocket_launch_outlined,
+                          onPressed:
+                              _working
+                                  ? null
+                                  : () => _action(() async {
+                                    await controller.startPrivateSandbox();
+                                    if (mounted && context.mounted) {
+                                      GoRouter.maybeOf(context)?.go('/home');
+                                    }
+                                  }, errorTarget: _AuthErrorTarget.sandbox),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: Tokens.md),
+                ],
                 if (controller.supportsStandalone) ...[
                   InfoCard(
                     child: Column(
@@ -185,16 +262,27 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           onPressed:
                               _working
                                   ? null
-                                  : () => _action(controller.enterStandalone),
+                                  : () => _action(
+                                    controller.enterStandalone,
+                                    errorTarget: _AuthErrorTarget.standalone,
+                                  ),
                         ),
+                        if (_standaloneError != null) ...[
+                          const SizedBox(height: Tokens.sm),
+                          ErrorNotice(message: tr(context, _standaloneError!)),
+                        ],
                       ],
                     ),
                   ),
                 ],
                 if (controller.supportsStandalone)
-                  const AiKeysPanel(quickSetup: true),
+                  const AiKeysPanel(
+                    quickSetup: true,
+                    collapseAdvancedProviders: true,
+                  ),
                 if (!controller.supabaseConfigured &&
-                    !controller.supportsStandalone)
+                    !controller.supportsStandalone &&
+                    !controller.sandboxModeAvailable)
                   InfoCard(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -466,7 +554,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                             }),
                     child: Text(tr(context, 'alreadyAccount')),
                   ),
-                if (!controller.supportsStandalone) const AiKeysPanel(),
+                if (!controller.supportsStandalone)
+                  const AiKeysPanel(collapseAdvancedProviders: true),
                 Text(
                   tr(context, 'privacySummary'),
                   textAlign: TextAlign.center,

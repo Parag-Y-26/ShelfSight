@@ -13,9 +13,11 @@ class AiKeysPanel extends ConsumerStatefulWidget {
     super.key,
     this.showRouting = true,
     this.quickSetup = false,
+    this.collapseAdvancedProviders = false,
   });
   final bool showRouting;
   final bool quickSetup;
+  final bool collapseAdvancedProviders;
   @override
   ConsumerState<AiKeysPanel> createState() => _AiKeysPanelState();
 }
@@ -117,10 +119,103 @@ class _AiKeysPanelState extends ConsumerState<AiKeysPanel> {
     super.dispose();
   }
 
+  Widget _buildProviderTile(
+    BuildContext context,
+    AppController app,
+    String provider,
+  ) => ExpansionTile(
+    key: ValueKey('ai-provider-$provider'),
+    title: Text(tr(context, 'option_$provider')),
+    subtitle: Text(
+      tr(context, _saved[provider] == true ? 'aiKeyPresent' : 'aiKeyMissing'),
+    ),
+    children: [
+      TextField(
+        key: ValueKey('ai-key-$provider'),
+        controller: _keys[provider],
+        enabled: !_busy,
+        obscureText: true,
+        autocorrect: false,
+        enableSuggestions: false,
+        maxLength: 8192,
+        decoration: InputDecoration(labelText: tr(context, 'aiApiKey')),
+      ),
+      TextField(
+        key: ValueKey('ai-vision-model-$provider'),
+        controller: _vision[provider],
+        enabled: !_busy,
+        autocorrect: false,
+        decoration: InputDecoration(labelText: tr(context, 'aiVisionModel')),
+      ),
+      TextField(
+        key: ValueKey('ai-decision-model-$provider'),
+        controller: _decision[provider],
+        enabled: !_busy,
+        autocorrect: false,
+        decoration: InputDecoration(labelText: tr(context, 'aiDecisionModel')),
+      ),
+      Wrap(
+        spacing: Tokens.sm,
+        children: [
+          TextButton(
+            onPressed: _busy ? null : () => _run(() => _save(provider)),
+            child: Text(tr(context, 'save')),
+          ),
+          TextButton(
+            key: ValueKey('ai-test-$provider'),
+            onPressed:
+                _busy
+                    ? null
+                    : () => _run(() async {
+                      await _save(provider);
+                      final result = await app.aiRouter.testConnection(
+                        provider,
+                      );
+                      if (mounted) {
+                        _latency[provider] = result.latencyMs;
+                        _notice = null;
+                      }
+                    }),
+            child: Text(
+              tr(
+                context,
+                widget.quickSetup ? 'verifyKey' : 'aiTestConnection',
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed:
+                _busy
+                    ? null
+                    : () => _run(() async {
+                      await app.aiCredentials.clear(provider);
+                      if (!mounted) return;
+                      _saved[provider] = false;
+                      _latency.remove(provider);
+                      _keys[provider]!.clear();
+                      app.aiSettingsChanged();
+                    }),
+            child: Text(tr(context, 'aiRemoveKey')),
+          ),
+        ],
+      ),
+      if (_latency[provider] case final ms?)
+        Text(tr(context, 'aiLatency', {'ms': ms.toStringAsFixed(0)})),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
     final app = ref.watch(appControllerProvider);
     if (app.config['ai'] is! Map) return const SizedBox.shrink();
+    final primaryProviders =
+        widget.collapseAdvancedProviders
+            ? AiCredentials.providers.where((p) => p == 'gemini')
+            : AiCredentials.providers;
+    final advancedProviders =
+        widget.collapseAdvancedProviders
+            ? AiCredentials.providers.where((p) => p != 'gemini').toList()
+            : const <String>[];
     return InfoCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -164,94 +259,15 @@ class _AiKeysPanelState extends ConsumerState<AiKeysPanel> {
                         }
                       },
             ),
-          for (final provider in AiCredentials.providers)
+          for (final provider in primaryProviders)
+            _buildProviderTile(context, app, provider),
+          if (advancedProviders.isNotEmpty)
             ExpansionTile(
-              key: ValueKey('ai-provider-$provider'),
-              title: Text(tr(context, 'option_$provider')),
-              subtitle: Text(
-                tr(
-                  context,
-                  _saved[provider] == true ? 'aiKeyPresent' : 'aiKeyMissing',
-                ),
-              ),
+              key: const ValueKey('advanced-providers-expander'),
+              title: Text(tr(context, 'advancedProvidersTitle')),
               children: [
-                TextField(
-                  key: ValueKey('ai-key-$provider'),
-                  controller: _keys[provider],
-                  enabled: !_busy,
-                  obscureText: true,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  maxLength: 8192,
-                  decoration: InputDecoration(
-                    labelText: tr(context, 'aiApiKey'),
-                  ),
-                ),
-                TextField(
-                  key: ValueKey('ai-vision-model-$provider'),
-                  controller: _vision[provider],
-                  enabled: !_busy,
-                  autocorrect: false,
-                  decoration: InputDecoration(
-                    labelText: tr(context, 'aiVisionModel'),
-                  ),
-                ),
-                TextField(
-                  key: ValueKey('ai-decision-model-$provider'),
-                  controller: _decision[provider],
-                  enabled: !_busy,
-                  autocorrect: false,
-                  decoration: InputDecoration(
-                    labelText: tr(context, 'aiDecisionModel'),
-                  ),
-                ),
-                Wrap(
-                  spacing: Tokens.sm,
-                  children: [
-                    TextButton(
-                      onPressed:
-                          _busy ? null : () => _run(() => _save(provider)),
-                      child: Text(tr(context, 'save')),
-                    ),
-                    TextButton(
-                      key: ValueKey('ai-test-$provider'),
-                      onPressed:
-                          _busy
-                              ? null
-                              : () => _run(() async {
-                                await _save(provider);
-                                final result = await app.aiRouter
-                                    .testConnection(provider);
-                                if (mounted) {
-                                  _latency[provider] = result.latencyMs;
-                                  _notice = null;
-                                }
-                              }),
-                      child: Text(
-                        tr(
-                          context,
-                          widget.quickSetup ? 'verifyKey' : 'aiTestConnection',
-                        ),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed:
-                          _busy
-                              ? null
-                              : () => _run(() async {
-                                await app.aiCredentials.clear(provider);
-                                if (!mounted) return;
-                                _saved[provider] = false;
-                                _latency.remove(provider);
-                                _keys[provider]!.clear();
-                                app.aiSettingsChanged();
-                              }),
-                      child: Text(tr(context, 'aiRemoveKey')),
-                    ),
-                  ],
-                ),
-                if (_latency[provider] case final ms?)
-                  Text(tr(context, 'aiLatency', {'ms': ms.toStringAsFixed(0)})),
+                for (final provider in advancedProviders)
+                  _buildProviderTile(context, app, provider),
               ],
             ),
           TextButton.icon(

@@ -1,0 +1,5 @@
+# ShelfSight Architectural Decisions
+
+## 2026-12-01 — Flutter 3.47.7 Linux Archive for Docker Web Builder
+- **What:** Use `debian:bookworm-slim` installing Google's official `flutter_linux_3.47.7-stable.tar.xz` (SHA-256 verified) for Stage 1 (`web-builder`) in the root `Dockerfile`, instead of `ghcr.io/cirruslabs/flutter:3.29.0`.
+- **Why:** Even though `app/pubspec.yaml` lists `sdk: '>=3.7.0 <4.0.0'`, locked and required dependencies (`google_mlkit_* ^0.16.1+` requiring Dart `^3.12.0` / Flutter `>=3.44.0`, `share_plus ^13.3.1` requiring Dart `>=3.10.0` / Flutter `>=3.38.1`, `supabase_flutter ^2.18.3` requiring Dart `>=3.9.0` / Flutter `>=3.35.0`, `flutter_secure_storage ^11.2.0` requiring Dart `>=3.8.0`) and `app/pubspec.lock` (`dart: ">=3.13.0 <4.0.0"`, `flutter: ">=3.47.0"`) fail `flutter pub get` under Flutter 3.29.0. Additionally, `ghcr.io/cirruslabs/flutter` tags stop at `3.44.0`. Using official Flutter `3.47.7` matches `.github/workflows/android.yml` and `app/pubspec.lock`. Confirmed by user on 2026-12-01.

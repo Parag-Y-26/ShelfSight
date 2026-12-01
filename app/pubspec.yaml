@@ -45,3 +45,4 @@ flutter:
     - assets/logo.jpeg
     - assets/defaults.json
     - assets/l10n/
+    - assets/demo/

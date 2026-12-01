@@ -82,6 +82,71 @@ class ApiClient {
   DateTime? get expiresAt => _expiry;
   Future<void> restore(String uid) => clear();
 
+  Dio _createDioForOrigin(int generation) {
+    final dio = Dio(
+      BaseOptions(
+        baseUrl: '${Uri.base.origin}/v1',
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 100),
+        sendTimeout: const Duration(seconds: 20),
+      ),
+    );
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onError: (error, handler) {
+          if (generation == _generation && error.response?.statusCode == 401) {
+            _token = null;
+            onUnauthorized?.call();
+          }
+          handler.next(error);
+        },
+      ),
+    );
+    return dio;
+  }
+
+  Future<Map<String, dynamic>> fetchPublicConfig() async {
+    final probe = Dio(
+      BaseOptions(
+        baseUrl: '${Uri.base.origin}/v1',
+        connectTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 10),
+      ),
+    );
+    try {
+      final response = await probe.get<dynamic>('/public-config');
+      final data = response.data;
+      if (data is Map) return Map<String, dynamic>.from(data);
+      return const {};
+    } finally {
+      probe.close(force: true);
+    }
+  }
+
+  Future<Map<String, dynamic>> connectSandbox() async {
+    final expected = _generation + 1;
+    await clear();
+    if (expected != _generation) throw const ApiFailure('sessionExpired');
+    final generation = _generation;
+    _dio = _createDioForOrigin(generation);
+    final response = await _dio!.post<Map<String, dynamic>>('/sandbox-session');
+    if (generation != _generation) throw const ApiFailure('sessionExpired');
+    final data = response.data;
+    final expiry =
+        DateTime.tryParse(data?['expires_at']?.toString() ?? '')?.toUtc();
+    if (data == null ||
+        data['session_token'] is! String ||
+        (data['session_token'] as String).isEmpty ||
+        expiry == null ||
+        !expiry.isAfter(DateTime.now().toUtc())) {
+      await clear();
+      throw const ApiFailure('invalidResponse');
+    }
+    _token = data['session_token'] as String;
+    _expiry = expiry;
+    return Map<String, dynamic>.from(data);
+  }
+
   Future<void> connectCloud({
     required String idToken,
     required String uid,
@@ -90,14 +155,7 @@ class ApiClient {
     await clear();
     if (expected != _generation) throw const ApiFailure('sessionExpired');
     final generation = _generation;
-    _dio = Dio(
-      BaseOptions(
-        baseUrl: '${Uri.base.origin}/v1',
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 100),
-        sendTimeout: const Duration(seconds: 20),
-      ),
-    );
+    _dio = _createDioForOrigin(generation);
     final response = await _dio!.post<Map<String, dynamic>>(
       '/cloud-session',
       data: {'device_name': 'ShelfSight browser'},
@@ -112,17 +170,6 @@ class ApiClient {
     }
     _token = data['session_token'] as String;
     _expiry = DateTime.parse(data['expires_at'] as String).toUtc();
-    _dio!.interceptors.add(
-      InterceptorsWrapper(
-        onError: (error, handler) {
-          if (generation == _generation && error.response?.statusCode == 401) {
-            _token = null;
-            onUnauthorized?.call();
-          }
-          handler.next(error);
-        },
-      ),
-    );
   }
 
   Future<void> pair({
@@ -190,6 +237,35 @@ class ApiClient {
       data: FormData.fromMap({
         'file': MultipartFile.fromBytes(file, filename: 'shelf.jpg'),
       }),
+      options: _options,
+    )).data;
+  });
+  Future<dynamic> postMultipart(
+    String path, {
+    Map<String, String> fields = const {},
+    List<({String field, String filename, Uint8List bytes, String? mimeType})>
+        files = const [],
+  }) => _guard(() async {
+    final form = FormData();
+    fields.forEach((key, value) => form.fields.add(MapEntry(key, value)));
+    for (final file in files) {
+      form.files.add(
+        MapEntry(
+          file.field,
+          MultipartFile.fromBytes(
+            file.bytes,
+            filename: file.filename,
+            contentType:
+                file.mimeType == null
+                    ? null
+                    : DioMediaType.parse(file.mimeType!),
+          ),
+        ),
+      );
+    }
+    return (await _ready(path).post<dynamic>(
+      path,
+      data: form,
       options: _options,
     )).data;
   });

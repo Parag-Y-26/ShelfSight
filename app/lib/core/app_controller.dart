@@ -62,6 +62,8 @@ class AppController extends ChangeNotifier {
     this.calibrations = const [],
     bool signedIn = true,
     this.supabaseConfigured = false,
+    this.sandboxModeAvailable = false,
+    bool sandboxActive = false,
   }) : cache = cache ?? OwnerCache(),
        settingsStore = settingsStore ?? DeviceSettingsStore(),
        aiCredentials = aiCredentials ?? AiCredentials(),
@@ -70,6 +72,7 @@ class AppController extends ChangeNotifier {
        _localRepository = localRepository,
        _standalone = localRepository != null,
        _authenticated = signedIn,
+       _sandboxActive = sandboxActive,
        initialized = true {
     _defaultConfig = Map<String, dynamic>.from(config);
     AppStrings.setResourceOverlay(config['strings']);
@@ -424,6 +427,9 @@ class AppController extends ChangeNotifier {
   bool _authenticated = false;
   bool initialized = false;
   bool supabaseConfigured = false;
+  bool sandboxModeAvailable = false;
+  bool _sandboxActive = false;
+  bool get isSandbox => _sandboxActive;
   bool passwordRecoveryPending = false;
   bool busy = false;
   bool isOffline = false;
@@ -492,6 +498,7 @@ class AppController extends ChangeNotifier {
   }
 
   String get displayName {
+    if (_sandboxActive) return 'Judge Sandbox';
     if (_usingLocalProfile) return _localProfileName ?? '';
     final user = _auth?.auth.currentUser;
     final metadataName =
@@ -532,6 +539,7 @@ class AppController extends ChangeNotifier {
             const String.fromEnvironment('SUPABASE_URL').isNotEmpty &&
             const String.fromEnvironment('SUPABASE_PUBLISHABLE_KEY').isNotEmpty;
       } else {
+        await _loadPublicConfig();
         await _initializeRemoteAuthentication();
       }
     } catch (_) {
@@ -540,6 +548,15 @@ class AppController extends ChangeNotifier {
     } finally {
       initialized = true;
       notifyListeners();
+    }
+  }
+
+  Future<void> _loadPublicConfig() async {
+    try {
+      final data = await api.fetchPublicConfig();
+      sandboxModeAvailable = data['sandbox_mode'] == true;
+    } catch (_) {
+      sandboxModeAvailable = false;
     }
   }
 
@@ -829,6 +846,79 @@ class AppController extends ChangeNotifier {
       'execution_mode': 'remote_server',
     }, global: true);
     await _userChanged(_auth?.auth.currentUser);
+  }
+
+  Future<void> startPrivateSandbox() async {
+    if (monitoringActive) throw const ApiFailure('settingsAfterMonitoring');
+    final generation = ++_generation;
+    _expiryTimer?.cancel();
+    await _localRepository?.close();
+    _standalone = false;
+    _usingLocalProfile = false;
+    _localProfileName = null;
+    _clearBusinessState();
+    error = null;
+    try {
+      final session = await api.connectSandbox();
+      if (!_current(generation)) return;
+      final ownerId = session['owner']?.toString() ?? 'sandbox';
+      _identityUid = ownerId;
+      _sandboxActive = true;
+      _authenticated = true;
+      _armExpiry();
+      _preferences = {
+        ..._preferences,
+        'global': {...deviceOverrides, 'execution_mode': 'remote_server'},
+      };
+      await _persistPreferences(_preferences);
+      if (!_current(generation)) return;
+      await cache.open(ownerId, server: api.serverIdentity);
+      if (!_current(generation)) return;
+      await refresh();
+      if (!_current(generation)) return;
+      final preferredStoreId = session['store_id']?.toString();
+      if (preferredStoreId != null &&
+          store?['id']?.toString() != preferredStoreId &&
+          stores.any((s) => s['id']?.toString() == preferredStoreId)) {
+        await selectStore(preferredStoreId);
+      }
+    } catch (e) {
+      if (_current(generation)) {
+        _authenticated = false;
+        _sandboxActive = false;
+        _identityUid = null;
+        await api.clear();
+        error = friendlyError(e);
+      }
+      rethrow;
+    }
+    if (_current(generation)) notifyListeners();
+  }
+
+  Future<void> wipePrivateSandbox() async {
+    if (monitoringActive) throw const ApiFailure('settingsAfterMonitoring');
+    ++_generation;
+    _expiryTimer?.cancel();
+    try {
+      if (api.paired) {
+        await api.delete('/stores');
+      }
+    } finally {
+      try {
+        await api.revoke();
+      } catch (_) {
+        await api.clear();
+      }
+      await cache.erase();
+      await cache.close();
+      _clearBusinessState();
+      _authenticated = false;
+      _sandboxActive = false;
+      _identityUid = null;
+      localeTag = null;
+      _setConfig(Map<String, dynamic>.from(_defaultConfig));
+      notifyListeners();
+    }
   }
 
   Future<void> pair({
@@ -1128,6 +1218,7 @@ class AppController extends ChangeNotifier {
     _setConfig(Map<String, dynamic>.from(_defaultConfig));
     await _auth?.auth.signOut();
     _authenticated = false;
+    _sandboxActive = false;
     try {
       if (_googleInitialization != null) await GoogleSignIn.instance.signOut();
     } catch (_) {}

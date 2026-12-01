@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     port: int = Field(default=8443, ge=1024, le=65535)
     public_address: str = ""
     cloud_mode: bool = False
+    sandbox_mode: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("SHELFSIGHT_SANDBOX_MODE"),
+    )
     web_dir: Path = ROOT / "app" / "build" / "web"
     product_lookup_url: str = ""
     product_user_agent: str = "ShelfSight/0.1 (local retail research)"

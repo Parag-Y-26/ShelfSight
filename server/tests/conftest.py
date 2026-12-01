@@ -27,9 +27,17 @@ class TestDetector:
 
 class TestVision:
     available, reason = False, "Test scan unavailable"
+    audit_calls: list = []
+    audit_result = None
 
     def scan(self, image):
         raise HTTPException(503, self.reason)
+
+    def audit_bay_diff(self, before_image, after_image, *, shelf_name=""):
+        if not self.available:
+            raise HTTPException(503, self.reason)
+        self.audit_calls.append((before_image, after_image, shelf_name))
+        return self.audit_result
 
 
 @pytest.fixture
@@ -43,7 +51,9 @@ def environment(tmp_path):
         _env_file=None,
     )
     detector = TestDetector()
-    app = create_app(settings, db=db, verifier=TestVerifier(), detector=detector, vision=TestVision())
+    vision = TestVision()
+    vision.audit_calls = []
+    app = create_app(settings, db=db, verifier=TestVerifier(), detector=detector, vision=vision)
     with TestClient(app) as client:
 
         def pair(who="a"):

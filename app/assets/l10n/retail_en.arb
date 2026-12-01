@@ -190,5 +190,18 @@
   "sevenDays": "7 Days",
   "thirtyDays": "30 Days",
   "custom": "Custom",
-  "rsCatalogAttribution": "Product data: Open Food Facts (openfoodfacts.org, Open Database License). Verify the package before use."
+  "rsCatalogAttribution": "Product data: Open Food Facts (openfoodfacts.org, Open Database License). Verify the package before use.",
+  "rsSingleBayScan": "Single Bay Scan",
+  "rsPlanogramDiffAudit": "Planogram Diff Audit",
+  "rsLoadSampleMallPhotos": "Load Sample Mall Bay Photos",
+  "rsBeforeBay": "Before (Reference Bay)",
+  "rsAfterBay": "After (Current Bay)",
+  "rsPickBeforeBay": "Upload Before Photo",
+  "rsPickAfterBay": "Upload After Photo",
+  "rsRunDiffAudit": "Run Planogram Diff Audit",
+  "rsOutOfShelfCount": "Out-of-Shelf",
+  "rsMisplacedCount": "Misplaced",
+  "rsRestockPriority": "Restock priority",
+  "rsAuditEventCitation": "Audit event: {id}",
+  "rsBeforeAfterDelta": "Before {before} → After {after} (Δ {delta})"
 }

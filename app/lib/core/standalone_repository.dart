@@ -1086,6 +1086,13 @@ class StandaloneMobileRepository implements ShelfSightRepository {
   Future<dynamic> uploadBytes(String path, Uint8List bytes) async =>
       throw const ApiFailure('aiUseDirectScan');
   @override
+  Future<dynamic> postMultipart(
+    String path, {
+    Map<String, String> fields = const {},
+    List<({String field, String filename, Uint8List bytes, String? mimeType})>
+        files = const [],
+  }) async => throw const ApiFailure('localModeUnsupported');
+  @override
   Future<WebSocketChannel> openSocket(String path) async =>
       throw const ApiFailure('monitorLocalOnly');
 }
