@@ -432,3 +432,26 @@ def test_ai_endpoint_uses_shared_ip_rate_limit(sandbox_environment):
         app.state.limiters["ai"].check("testclient")
     response = client.post(f"/v1/stores/{sandbox['store_id']}/decisions", headers=headers)
     assert response.status_code == 429
+
+
+def test_audit_diff_uses_shared_ai_ip_rate_limit(sandbox_environment):
+    import cv2
+    import numpy as np
+
+    client, app = sandbox_environment
+    sandbox, headers = open_sandbox(client)
+    snapshot = client.get(f"/v1/stores/{sandbox['store_id']}/snapshot", headers=headers).json()
+    shelf_id = snapshot["shelves"][0]["id"]
+    for _ in range(10):
+        app.state.limiters["ai"].check("testclient")
+    _, encoded = cv2.imencode(".jpg", np.zeros((16, 16, 3), dtype=np.uint8))
+    image = encoded.tobytes()
+    response = client.post(
+        f"/v1/stores/{sandbox['store_id']}/shelves/{shelf_id}/audit-diff",
+        headers=headers,
+        files={
+            "before": ("before.jpg", image, "image/jpeg"),
+            "after": ("after.jpg", image, "image/jpeg"),
+        },
+    )
+    assert response.status_code == 429

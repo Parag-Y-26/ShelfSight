@@ -910,6 +910,7 @@ def create_app(
     async def audit_diff(
         store_id: str,
         shelf_id: str,
+        request: Request,
         uid: Owner,
         before: UploadFile = File(...),
         after: UploadFile = File(...),
@@ -919,6 +920,7 @@ def create_app(
         shelf = db.get("shelf", shelf_id, uid)
         if shelf["store_id"] != store_id:
             raise HTTPException(404, "Shelf is unavailable")
+        ai_limiter.check(client_peer(request))
         limiter.check(f"audit:{uid}")
         if "injected" in vision_providers:
             audit_model = vision_providers["injected"]
