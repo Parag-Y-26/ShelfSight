@@ -15,6 +15,7 @@ from shelfsight.providers import (
     DisabledDecisionEngine,
     GeminiVisionModel,
     MediaPipeDetector,
+    _thinking_config,
     base64_image,
     decode_image,
 )
@@ -109,3 +110,87 @@ def test_events_cannot_be_mutated(store):
     event = app.state.db.event("a", data["store"]["id"], "test", {})
     with pytest.raises(sqlite3.IntegrityError):
         app.state.db.execute("UPDATE events SET kind='tampered' WHERE id=?", (event["id"],))
+
+
+def test_thinking_config_selects_budget_for_gemini_2_5_and_level_for_newer_models():
+    assert _thinking_config("gemini-2.5-flash", "") is None
+    assert _thinking_config("gemini-3-flash-preview", None) is None
+
+    cfg_25 = _thinking_config("gemini-2.5-flash", "low")
+    assert cfg_25 is not None
+    assert cfg_25.thinking_budget == 1024
+    assert cfg_25.thinking_level is None
+
+    cfg_3 = _thinking_config("gemini-3-flash-preview", "low")
+    assert cfg_3 is not None
+    assert cfg_3.thinking_budget is None
+    assert str(cfg_3.thinking_level).lower().endswith("low")
+
+    cfg_4 = _thinking_config("gemini-4-pro", "high")
+    assert cfg_4 is not None
+    assert cfg_4.thinking_budget is None
+    assert str(cfg_4.thinking_level).lower().endswith("high")
+
+
+def test_audit_bay_diff_normalizes_minor_arithmetic_slips(tmp_path, monkeypatch):
+    import json
+
+    from google import genai
+
+    captured = {}
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["thinking_config"] = config.thinking_config
+            payload = {
+                "items": [
+                    {
+                        "sku_name": "Cola 500ml",
+                        "brand": "Acme",
+                        "before_facings": 4,
+                        "after_facings": 0,
+                        "delta": -99,
+                        "status": "out_of_shelf",
+                    },
+                    {
+                        "sku_name": "Sparkling Water",
+                        "brand": None,
+                        "before_facings": 2,
+                        "after_facings": 3,
+                        "delta": 0,
+                        "status": "misplaced",
+                    },
+                ],
+                "out_of_shelf_count": 7,
+                "misplaced_count": 4,
+                "restock_priority": ["Cola 500ml", "Unaudited SKU", "Cola 500ml"],
+                "reasoning_summary": "Cola is out of shelf and Sparkling Water shifted.",
+            }
+            return SimpleNamespace(text=json.dumps(payload))
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.models = FakeModels()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    settings = Settings(
+        runtime_dir=tmp_path,
+        gemini_api_key="test-key",
+        gemini_model="gemini-2.5-flash",
+        _env_file=None,
+    )
+    config = BusinessConfig(ROOT / "app/assets/defaults.json")
+    model = GeminiVisionModel(settings, config)
+    result = model.audit_bay_diff(b"\xff\xd8before", b"\xff\xd8after", shelf_name="Bay A")
+
+    assert captured["model"] == "gemini-2.5-flash"
+    assert captured["thinking_config"].thinking_budget == 1024
+    assert result["items"][0]["delta"] == -4
+    assert result["items"][1]["delta"] == 1
+    assert result["out_of_shelf_count"] == 1
+    assert result["misplaced_count"] == 1
+    assert result["restock_priority"] == ["Cola 500ml"]

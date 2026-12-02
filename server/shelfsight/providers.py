@@ -67,6 +67,16 @@ def _filter_event_ids(values: list[str], valid_ids: set[str]) -> list[str]:
     return [event_id for event_id in dict.fromkeys(values) if event_id in valid_ids]
 
 
+def _thinking_config(model_name: str, level: str | None):
+    if not level:
+        return None
+    from google.genai import types
+
+    if "2.5" in (model_name or ""):
+        return types.ThinkingConfig(thinking_budget=1024)
+    return types.ThinkingConfig(thinking_level=level)
+
+
 def _one_line(value: str) -> str:
     return " ".join(str(value).split())
 
@@ -394,10 +404,8 @@ class GeminiVisionModel:
                     response_mime_type="application/json",
                     response_json_schema=ScanOutput.model_json_schema(),
                     max_output_tokens=self.settings.gemini_max_output_tokens,
-                    thinking_config=(
-                        types.ThinkingConfig(thinking_level=self.settings.gemini_thinking_level)
-                        if self.settings.gemini_thinking_level
-                        else None
+                    thinking_config=_thinking_config(
+                        self.settings.gemini_model, self.settings.gemini_thinking_level
                     ),
                 ),
             )
@@ -483,12 +491,50 @@ class GeminiVisionModel:
                     response_mime_type="application/json",
                     response_json_schema=PlanogramAuditOutput.model_json_schema(),
                     max_output_tokens=self.settings.gemini_max_output_tokens,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level=self.settings.gemini_thinking_level or "low"
+                    thinking_config=_thinking_config(
+                        self.settings.gemini_model, self.settings.gemini_thinking_level or "low"
                     ),
                 ),
             )
-            parsed = PlanogramAuditOutput.model_validate_json(response.text or "")
+            raw = json.loads(response.text or "")
+            if isinstance(raw, dict):
+                items = raw.get("items")
+                if isinstance(items, list):
+                    audited_skus: set[str] = set()
+                    out_of_shelf_count = 0
+                    misplaced_count = 0
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        before_facings = item.get("before_facings")
+                        after_facings = item.get("after_facings")
+                        if (
+                            isinstance(before_facings, int)
+                            and not isinstance(before_facings, bool)
+                            and isinstance(after_facings, int)
+                            and not isinstance(after_facings, bool)
+                        ):
+                            item["delta"] = after_facings - before_facings
+                        sku_name = item.get("sku_name")
+                        if isinstance(sku_name, str) and sku_name.strip():
+                            audited_skus.add(sku_name.strip())
+                        status = item.get("status")
+                        if status == "out_of_shelf":
+                            out_of_shelf_count += 1
+                        elif status == "misplaced":
+                            misplaced_count += 1
+                    raw["out_of_shelf_count"] = out_of_shelf_count
+                    raw["misplaced_count"] = misplaced_count
+                    restock_priority = raw.get("restock_priority")
+                    if isinstance(restock_priority, list):
+                        raw["restock_priority"] = list(
+                            dict.fromkeys(
+                                name.strip()
+                                for name in restock_priority
+                                if isinstance(name, str) and name.strip() in audited_skus
+                            )
+                        )
+            parsed = PlanogramAuditOutput.model_validate(raw)
         except Exception as exc:
             # Provider exceptions may contain URLs with credentials or raw model output.
             status = getattr(exc, "code", None)
@@ -574,10 +620,8 @@ class GeminiVisionModel:
                     response_mime_type="application/json",
                     response_json_schema=FloorOpsCopilotOutput.model_json_schema(),
                     max_output_tokens=self.settings.gemini_max_output_tokens,
-                    thinking_config=(
-                        types.ThinkingConfig(thinking_level=self.settings.gemini_thinking_level)
-                        if self.settings.gemini_thinking_level
-                        else None
+                    thinking_config=_thinking_config(
+                        model_name, self.settings.gemini_thinking_level
                     ),
                 ),
             )
